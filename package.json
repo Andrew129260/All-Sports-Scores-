@@ -7,9 +7,6 @@
     ],
     "name": "pebble-sports",
     "pebble": {
-        "capabilities": [
-            "location"
-        ],
         "displayName": "All Sports Scores",
         "enableMultiJS": true,
         "manifestVersion": 2,
@@ -52,13 +49,6 @@
         "projectType": "native",
         "resources": {
             "media": [
-                {
-                    "file": "images/Mls-16.png",
-                    "name": "Mls_16",
-                    "storageFormat": "pbi",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
                 {
                     "file": "images/Baseball-16.png",
                     "name": "BASEBALL_16",
@@ -116,6 +106,13 @@
                     "type": "bitmap"
                 },
                 {
+                    "file": "images/Mls-16.png",
+                    "name": "Mls_16",
+                    "storageFormat": "pbi",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
                     "file": "data/vector/confirm_sequence.pdc",
                     "name": "ANIM_CONFIRM",
                     "type": "raw"
@@ -145,22 +142,8 @@
                     "type": "bitmap"
                 },
                 {
-                    "file": "images/Generic-25.png",
-                    "name": "GENERIC_25",
-                    "storageFormat": "pbi",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/Hockey-25.png",
-                    "name": "HOCKEY_25",
-                    "storageFormat": "pbi",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/Mls-25.png",
-                    "name": "Mls_25",
+                    "file": "images/mma 25.png",
+                    "name": "IMAGE_SPORT_MMA25",
                     "storageFormat": "pbi",
                     "targetPlatforms": null,
                     "type": "bitmap"
@@ -187,6 +170,13 @@
                     "type": "bitmap"
                 },
                 {
+                    "file": "images/afl 16.png",
+                    "name": "IMAGE_SPORT_AFL16",
+                    "storageFormat": "pbi",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
                     "file": "images/Soccer-25.png",
                     "name": "SOCCER_25",
                     "storageFormat": "pbi",
@@ -201,22 +191,15 @@
                     "type": "bitmap"
                 },
                 {
-                    "file": "images/Star-25.png",
-                    "name": "STAR_25",
-                    "storageFormat": "pbi",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
-                    "file": "images/afl 16.png",
-                    "name": "IMAGE_SPORT_AFL16",
-                    "storageFormat": "pbi",
-                    "targetPlatforms": null,
-                    "type": "bitmap"
-                },
-                {
                     "file": "images/afl 25.png",
                     "name": "IMAGE_SPORT_AFL25",
+                    "storageFormat": "pbi",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
+                    "file": "images/Star-25.png",
+                    "name": "STAR_25",
                     "storageFormat": "pbi",
                     "targetPlatforms": null,
                     "type": "bitmap"
@@ -229,15 +212,29 @@
                     "type": "bitmap"
                 },
                 {
-                    "file": "images/mma 16.png",
-                    "name": "IMAGE_SPORT_MMA16",
+                    "file": "images/Generic-25.png",
+                    "name": "GENERIC_25",
                     "storageFormat": "pbi",
                     "targetPlatforms": null,
                     "type": "bitmap"
                 },
                 {
-                    "file": "images/mma 25.png",
-                    "name": "IMAGE_SPORT_MMA25",
+                    "file": "images/Hockey-25.png",
+                    "name": "HOCKEY_25",
+                    "storageFormat": "pbi",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
+                    "file": "images/Mls-25.png",
+                    "name": "Mls_25",
+                    "storageFormat": "pbi",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
+                    "file": "images/mma 16.png",
+                    "name": "IMAGE_SPORT_MMA16",
                     "storageFormat": "pbi",
                     "targetPlatforms": null,
                     "type": "bitmap"
@@ -277,8 +274,14 @@
             "flint"
         ],
         "usesPermissions": [
-            "Internet",
-            "Location",
+            {
+                "name": "Internet",
+                "parameters": {
+                    "domains": [
+                        "site.api.espn.com"
+                    ]
+                }
+            },
             "Timeline"
         ],
         "uuid": "54dd282f-3cb0-4e13-9cb4-60394f40e674",
@@ -286,5 +289,5 @@
             "watchface": false
         }
     },
-    "version": "10.0.2"
+    "version": "10.0.5"
 }
