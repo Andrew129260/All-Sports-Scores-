@@ -1,4 +1,5 @@
 #include "pebble.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -7,7 +8,13 @@
 #include "games-handler.h"
 #include "../../model/models.h"
 
+#define GAME_LIST_INITIAL_TIMEOUT_MS 20000
+#define GAME_LIST_ITEM_TIMEOUT_MS    8000
+#define GAME_UPDATE_TIMEOUT_MS       10000
+#define BREAKDOWN_TIMEOUT_MS         12000
+
 // Separate request tracking
+static int s_next_request_id = 0;
 static int current_list_request = -1;
 static int current_update_request = -1;
 static int current_breakdown_request = -1;
@@ -15,30 +22,10 @@ static int current_breakdown_request = -1;
 static int games_count = 0;
 static int expected_games = 0;
 
-#if defined(PBL_PLATFORM_APLITE)
-    #define MAX_GAMES 5
-#elif defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
     #define MAX_GAMES 150
 #else
     #define MAX_GAMES 50
-#endif
-
-// Aplite's fixed-size string pool
-#if defined(PBL_PLATFORM_APLITE)
-typedef struct {
-    char league[16];
-    char t1_name[6];
-    char t2_name[6];
-    char t1_score[12];
-    char t2_score[12];
-    char t1_record[12];
-    char t2_record[12];
-    char time[22];
-    char details[32];
-    char broadcast[16];
-} GameStringPool;
-
-static GameStringPool s_string_pool[MAX_GAMES];
 #endif
 
 static Game s_games[MAX_GAMES];
@@ -50,7 +37,68 @@ static GameUpdateCallback on_game_update = NULL;
 static BreakdownSuccessCallback on_breakdown_success = NULL;
 static GameListErrorCallback on_breakdown_error = NULL;
 
+static AppTimer *s_list_timeout_timer = NULL;
+static AppTimer *s_update_timeout_timer = NULL;
+static AppTimer *s_breakdown_timeout_timer = NULL;
+
 static char empty_string[] = "";
+
+// =========================================================
+// FORWARD DECLARATIONS
+// =========================================================
+
+static void finish_list_error(AppError error);
+static void list_timeout_callback(void *data);
+static void breakdown_timeout_callback(void *data);
+
+// =========================================================
+// REQUEST ID & TIMER HELPERS
+// =========================================================
+
+static int next_request_id(void) {
+    if (s_next_request_id >= INT32_MAX - 1 || s_next_request_id < 0) {
+        s_next_request_id = 0;
+    }
+    return ++s_next_request_id;
+}
+
+static void cancel_list_timeout(void) {
+    if (s_list_timeout_timer) {
+        app_timer_cancel(s_list_timeout_timer);
+        s_list_timeout_timer = NULL;
+    }
+}
+
+static void schedule_list_timeout(uint32_t timeout_ms) {
+    cancel_list_timeout();
+    s_list_timeout_timer = app_timer_register(
+        timeout_ms,
+        list_timeout_callback,
+        NULL
+    );
+
+    if (!s_list_timeout_timer) {
+        APP_LOG(
+            APP_LOG_LEVEL_ERROR,
+            "Failed to create game list timeout timer"
+        );
+        finish_list_error(ConnectionError);
+    }
+}
+
+static void cancel_update_timeout(void) {
+    if (s_update_timeout_timer) {
+        app_timer_cancel(s_update_timeout_timer);
+        s_update_timeout_timer = NULL;
+    }
+}
+
+static void cancel_breakdown_timeout(void) {
+    if (s_breakdown_timeout_timer) {
+        app_timer_cancel(s_breakdown_timeout_timer);
+        s_breakdown_timeout_timer = NULL;
+    }
+}
 
 // =========================================================
 // MEMORY MANAGEMENT
@@ -60,17 +108,6 @@ static void safe_free(char *str) {
     if (!str || str == empty_string) {
         return;
     }
-
-#if defined(PBL_PLATFORM_APLITE)
-    uintptr_t address = (uintptr_t)str;
-    uintptr_t pool_start = (uintptr_t)&s_string_pool[0];
-    uintptr_t pool_end =
-        (uintptr_t)&s_string_pool[MAX_GAMES];
-
-    if (address >= pool_start && address < pool_end) {
-        return;
-    }
-#endif
 
     free(str);
 }
@@ -106,12 +143,16 @@ static void free_games_array(void) {
 }
 
 void handle_cancel_breakdown_request(void) {
+    cancel_breakdown_timeout();
     current_breakdown_request = -1;
     on_breakdown_success = NULL;
     on_breakdown_error = NULL;
 }
 
 void handle_clear_games(void) {
+    cancel_list_timeout();
+    cancel_update_timeout();
+
     current_list_request = -1;
     current_update_request = -1;
 
@@ -165,9 +206,7 @@ static int32_t get_dict_int_safe(
 static char *copy_dict_string(
     DictionaryIterator *dict,
     uint32_t key,
-    const char *debug_name,
-    char *aplite_buf,
-    size_t aplite_buf_size
+    const char *debug_name
 ) {
     Tuple *tuple = dict_find(dict, key);
 
@@ -193,22 +232,6 @@ static char *copy_dict_string(
     }
 
     size_t len = (size_t)(end - source);
-
-#if defined(PBL_PLATFORM_APLITE)
-    if (aplite_buf && aplite_buf_size > 0) {
-        size_t safe_len = len;
-
-        if (safe_len >= aplite_buf_size) {
-            safe_len = aplite_buf_size - 1;
-        }
-
-        memcpy(aplite_buf, source, safe_len);
-        aplite_buf[safe_len] = '\0';
-
-        return aplite_buf;
-    }
-#endif
-
     char *str = malloc(len + 1);
 
     if (!str) {
@@ -226,10 +249,13 @@ static char *copy_dict_string(
 }
 
 // =========================================================
-// CALLBACK COMPLETION
+// CALLBACK COMPLETION & TIMEOUTS
 // =========================================================
 
 static void finish_list_error(AppError error) {
+    cancel_list_timeout();
+    free_games_array();
+
     GameListErrorCallback callback = on_games_error;
 
     current_list_request = -1;
@@ -240,6 +266,8 @@ static void finish_list_error(AppError error) {
 }
 
 static void finish_list_success(void) {
+    cancel_list_timeout();
+
     GameListSuccessCallback callback = on_games_success;
 
     current_list_request = -1;
@@ -250,12 +278,67 @@ static void finish_list_success(void) {
 }
 
 static void finish_update(GameUpdateResult result) {
+    cancel_update_timeout();
+
     GameUpdateCallback callback = on_game_update;
 
     current_update_request = -1;
     on_game_update = NULL;
 
     if (callback) callback(result);
+}
+
+static void list_timeout_callback(void *data) {
+    (void)data;
+    s_list_timeout_timer = NULL;
+
+    if (current_list_request == -1) {
+        return;
+    }
+
+    APP_LOG(
+        APP_LOG_LEVEL_WARNING,
+        "Game list request timed out (%d of %d received)",
+        games_count,
+        expected_games
+    );
+
+    finish_list_error(ConnectionError);
+}
+
+static void update_timeout_callback(void *data) {
+    (void)data;
+    s_update_timeout_timer = NULL;
+
+    if (current_update_request == -1) {
+        return;
+    }
+
+    APP_LOG(
+        APP_LOG_LEVEL_WARNING,
+        "Game refresh request timed out"
+    );
+
+    finish_update(GameUpdateNetworkError);
+}
+
+static void breakdown_timeout_callback(void *data) {
+    (void)data;
+    s_breakdown_timeout_timer = NULL;
+
+    if (current_breakdown_request == -1) {
+        return;
+    }
+
+    APP_LOG(
+        APP_LOG_LEVEL_WARNING,
+        "Breakdown request timed out"
+    );
+
+    GameListErrorCallback error = on_breakdown_error;
+    handle_cancel_breakdown_request();
+
+    if (error) error(ConnectionError);
 }
 
 // =========================================================
@@ -270,7 +353,7 @@ void handle_request_games(
 ) {
     handle_clear_games();
 
-    int request_id = rand();
+    int request_id = next_request_id();
 
     DictionaryIterator *out_iter = NULL;
 
@@ -312,6 +395,8 @@ void handle_request_games(
     current_list_request = request_id;
     on_games_success = on_success;
     on_games_error = on_error;
+
+    schedule_list_timeout(GAME_LIST_INITIAL_TIMEOUT_MS);
 }
 
 // =========================================================
@@ -331,7 +416,7 @@ void handle_request_breakdown(
     // Invalidate any older breakdown request.
     handle_cancel_breakdown_request();
 
-    int request_id = rand();
+    int request_id = next_request_id();
 
     DictionaryIterator *out_iter = NULL;
 
@@ -386,6 +471,23 @@ void handle_request_breakdown(
     current_breakdown_request = request_id;
     on_breakdown_success = on_success;
     on_breakdown_error = on_error;
+
+    s_breakdown_timeout_timer = app_timer_register(
+        BREAKDOWN_TIMEOUT_MS,
+        breakdown_timeout_callback,
+        NULL
+    );
+
+    if (!s_breakdown_timeout_timer) {
+        APP_LOG(
+            APP_LOG_LEVEL_ERROR,
+            "Failed to create breakdown timeout timer"
+        );
+
+        GameListErrorCallback error = on_breakdown_error;
+        handle_cancel_breakdown_request();
+        if (error) error(ConnectionError);
+    }
 }
 
 void handle_breakdown_received(DictionaryIterator *iter) {
@@ -406,7 +508,7 @@ void handle_breakdown_received(DictionaryIterator *iter) {
     BreakdownSuccessCallback success = on_breakdown_success;
     GameListErrorCallback error = on_breakdown_error;
 
-    // Prevent duplicate callbacks before invoking the UI.
+    // Prevent duplicate callbacks and cancel timeout before invoking the UI.
     handle_cancel_breakdown_request();
 
     if (tuple &&
@@ -445,7 +547,7 @@ void update_game(Game *game, GameUpdateCallback on_update) {
         return;
     }
 
-    int request_id = rand();
+    int request_id = next_request_id();
 
     DictionaryIterator *out_iter = NULL;
 
@@ -483,6 +585,23 @@ void update_game(Game *game, GameUpdateCallback on_update) {
 
     current_update_request = request_id;
     on_game_update = on_update;
+
+    cancel_update_timeout();
+
+    s_update_timeout_timer = app_timer_register(
+        GAME_UPDATE_TIMEOUT_MS,
+        update_timeout_callback,
+        NULL
+    );
+
+    if (!s_update_timeout_timer) {
+        APP_LOG(
+            APP_LOG_LEVEL_ERROR,
+            "Failed to create game refresh timeout timer"
+        );
+
+        finish_update(GameUpdateNetworkError);
+    }
 }
 
 // =========================================================
@@ -492,34 +611,7 @@ void update_game(Game *game, GameUpdateCallback on_update) {
 void game_set(Game *game, DictionaryIterator *iter) {
     if (!game || !iter) return;
 
-#if defined(PBL_PLATFORM_APLITE)
-    // Only pool storage for entries in our static array.
-    GameStringPool *pool = NULL;
-
-    uintptr_t address = (uintptr_t)game;
-    uintptr_t start = (uintptr_t)&s_games[0];
-    uintptr_t end = (uintptr_t)&s_games[MAX_GAMES];
-
-    if (address >= start && address < end) {
-        size_t offset = (size_t)(address - start);
-
-        if (offset % sizeof(Game) == 0) {
-            size_t index = offset / sizeof(Game);
-
-            if (index < MAX_GAMES) {
-                pool = &s_string_pool[index];
-            }
-        }
-    }
-
-#define GET_STR(key, name, field) \
-    copy_dict_string(iter, key, name, \
-        pool ? pool->field : NULL, \
-        pool ? sizeof(pool->field) : 0)
-#else
-#define GET_STR(key, name, field) \
-    copy_dict_string(iter, key, name, NULL, 0)
-#endif
+#define GET_STR(key, name) copy_dict_string(iter, key, name)
 
     Game parsed = {0};
 
@@ -530,24 +622,19 @@ void game_set(Game *game, DictionaryIterator *iter) {
         iter, MESSAGE_KEY_SEND_GAME_SPORT, 0);
 
     parsed.league =
-        GET_STR(MESSAGE_KEY_SEND_GAME_LEAGUE,
-                "League", league);
+        GET_STR(MESSAGE_KEY_SEND_GAME_LEAGUE, "League");
 
     char *t1_name =
-        GET_STR(MESSAGE_KEY_SEND_GAME_TEAM_1_NAME,
-                "Team1Name", t1_name);
+        GET_STR(MESSAGE_KEY_SEND_GAME_TEAM_1_NAME, "Team1Name");
 
     char *t2_name =
-        GET_STR(MESSAGE_KEY_SEND_GAME_TEAM_2_NAME,
-                "Team2Name", t2_name);
+        GET_STR(MESSAGE_KEY_SEND_GAME_TEAM_2_NAME, "Team2Name");
 
     char *t1_score =
-        GET_STR(MESSAGE_KEY_SEND_GAME_TEAM_1_SCORE,
-                "Team1Score", t1_score);
+        GET_STR(MESSAGE_KEY_SEND_GAME_TEAM_1_SCORE, "Team1Score");
 
     char *t2_score =
-        GET_STR(MESSAGE_KEY_SEND_GAME_TEAM_2_SCORE,
-                "Team2Score", t2_score);
+        GET_STR(MESSAGE_KEY_SEND_GAME_TEAM_2_SCORE, "Team2Score");
 
     parsed.team1 = (Team) {
         .name = t1_name,
@@ -559,8 +646,7 @@ void game_set(Game *game, DictionaryIterator *iter) {
         .winner = get_dict_int_safe(
             iter, MESSAGE_KEY_SEND_GAME_TEAM_1_WINNER, 0),
         .record = GET_STR(
-            MESSAGE_KEY_SEND_GAME_TEAM_1_RECORD,
-            "Team1Record", t1_record)
+            MESSAGE_KEY_SEND_GAME_TEAM_1_RECORD, "Team1Record")
     };
 
     parsed.team2 = (Team) {
@@ -573,24 +659,20 @@ void game_set(Game *game, DictionaryIterator *iter) {
         .winner = get_dict_int_safe(
             iter, MESSAGE_KEY_SEND_GAME_TEAM_2_WINNER, 0),
         .record = GET_STR(
-            MESSAGE_KEY_SEND_GAME_TEAM_2_RECORD,
-            "Team2Record", t2_record)
+            MESSAGE_KEY_SEND_GAME_TEAM_2_RECORD, "Team2Record")
     };
 
     parsed.possession = get_dict_int_safe(
         iter, MESSAGE_KEY_SEND_GAME_POSSESSION, 2);
 
     parsed.time =
-        GET_STR(MESSAGE_KEY_SEND_GAME_TIME,
-                "Time", time);
+        GET_STR(MESSAGE_KEY_SEND_GAME_TIME, "Time");
 
     parsed.details =
-        GET_STR(MESSAGE_KEY_SEND_GAME_DETAILS,
-                "Details", details);
+        GET_STR(MESSAGE_KEY_SEND_GAME_DETAILS, "Details");
 
     parsed.broadcast =
-        GET_STR(MESSAGE_KEY_SEND_GAME_BROADCAST,
-                "Broadcast", broadcast);
+        GET_STR(MESSAGE_KEY_SEND_GAME_BROADCAST, "Broadcast");
 
 #if defined(PBL_ROUND)
     size_t summary_len =
@@ -671,6 +753,7 @@ void handle_games_recieved(DictionaryIterator *iter) {
         expected_games =
             total_games > MAX_GAMES ? MAX_GAMES : total_games;
 
+        schedule_list_timeout(GAME_LIST_ITEM_TIMEOUT_MS);
         return;
     }
 
@@ -713,6 +796,8 @@ void handle_games_recieved(DictionaryIterator *iter) {
         }
 
         finish_list_success();
+    } else {
+        schedule_list_timeout(GAME_LIST_ITEM_TIMEOUT_MS);
     }
 }
 
@@ -778,7 +863,9 @@ void handle_game_outbox_failed(DictionaryIterator *iter) {
     int request_id =
         get_dict_int_safe(iter, MESSAGE_KEY_REQUEST_ID, -1);
 
-    if (dict_find(iter, MESSAGE_KEY_REQUEST_BREAKDOWN) &&
+    // Only route a breakdown failure when a breakdown request is active.
+    if (current_breakdown_request != -1 &&
+        dict_find(iter, MESSAGE_KEY_REQUEST_BREAKDOWN) &&
         request_id == current_breakdown_request) {
 
         GameListErrorCallback callback = on_breakdown_error;
@@ -789,14 +876,18 @@ void handle_game_outbox_failed(DictionaryIterator *iter) {
         return;
     }
 
-    if (dict_find(iter, MESSAGE_KEY_UPDATE_GAME_SPORT) &&
+    // Only route a refresh failure when a refresh request is active.
+    if (current_update_request != -1 &&
+        dict_find(iter, MESSAGE_KEY_UPDATE_GAME_SPORT) &&
         request_id == current_update_request) {
 
         finish_update(GameUpdateNetworkError);
         return;
     }
 
-    if (dict_find(iter, MESSAGE_KEY_LOAD_GAMES) &&
+    // Only route a list failure when a list request is active.
+    if (current_list_request != -1 &&
+        dict_find(iter, MESSAGE_KEY_LOAD_GAMES) &&
         request_id == current_list_request) {
 
         finish_list_error(ConnectionError);

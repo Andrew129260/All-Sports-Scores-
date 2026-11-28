@@ -1,10 +1,9 @@
 #pragma once
 #include "pebble.h"
-#include "../../../data/model/models.h" // Or wherever your Game struct is defined
+#include "../../../data/model/models.h"
 
-// The global pointer we just created in score-screen.c
 extern Game *g_game;
 
-// Function prototypes
 void show_score_screen(Game *game);
 void hide_score_screen(void);
+void score_screen_reload_ui(void);

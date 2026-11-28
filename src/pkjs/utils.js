@@ -6,26 +6,24 @@
  * @return {Object}                   The grouped object
  */
 const groupBy = function (arr, criteria) {
-	return arr.reduce(function (obj, item) {
+    return arr.reduce(function (obj, item) {
 
-		// Check if the criteria is a function to run on the item or a property of it
-		const key = typeof criteria === 'function' ? criteria(item) : item[criteria];
+        // Check if the criteria is a function to run on the item or a property of it
+        const key = typeof criteria === 'function' ? criteria(item) : item[criteria];
 
-		// If the key doesn't exist yet, create it
-		if (!obj.hasOwnProperty(key)) {
-			obj[key] = [];
-		}
+        // If the key doesn't exist yet, create it
+        if (!obj.hasOwnProperty(key)) {
+            obj[key] = [];
+        }
 
-		// Push the value to the object
-		obj[key].push(item);
+        // Push the value to the object
+        obj[key].push(item);
 
-		// Return the object to the next item in the loop
-		return obj;
+        // Return the object to the next item in the loop
+        return obj;
 
-	}, {});
+    }, {});
 };
-
-
 
 function ordinalSuffixOf(i) {
     const j = i % 10,
@@ -44,14 +42,14 @@ function ordinalSuffixOf(i) {
 
 const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 function dateToScheduleDate(date) {
-    return weekdays[date.getDay()] + " " + (date.getMonth() + 1) + "/" + date.getDate()
+    return weekdays[date.getDay()] + " " + (date.getMonth() + 1) + "/" + date.getDate();
 }
 
 function dateToScheduleTime(date) {
     const mins = date.getMinutes();
     const hours = date.getHours();
-    const formattedHours = ((hours - 1) % 12) + 1; // convert 0 to 12
-    return formattedHours + ":" + (mins <= 9 ? '0' + mins : mins) + (hours >= 12 ? "pm" : "am")
+    const formattedHours = (hours % 12) || 12; // convert 0 to 12
+    return formattedHours + ":" + (mins <= 9 ? '0' + mins : mins) + (hours >= 12 ? "pm" : "am");
 }
 
 module.exports.groupBy = groupBy;

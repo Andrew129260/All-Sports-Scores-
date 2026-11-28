@@ -45,9 +45,6 @@ static bool s_ui_built = false;
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
 
-static char s_date_buffer[32];
-static char s_broad_buffer[32];
-
 static AppTimer *s_result_push_timer = NULL;
 static int s_pending_fav_game_id = 0;
 static bool s_favorite_request_pending = false;
@@ -58,6 +55,7 @@ static int16_t s_touch_start_x = 0;
 static int16_t s_touch_start_y = 0;
 
 static bool s_touch_subscribed = false;
+static bool s_touch_active = false;
 
 #if defined(PBL_ROUND)
 static char s_round_footer_buffer[64];
@@ -82,6 +80,9 @@ static void append_round_footer(
         text
     );
 }
+#else
+static char s_date_buffer[32];
+static char s_broad_buffer[32];
 #endif
 
 #else
@@ -96,45 +97,6 @@ static AppTimer *s_action_menu_timer = NULL;
 
 static void build_ui(Window *window);
 static void tear_down_ui(void);
-
-// =========================================================
-// REFRESH CALLBACK
-// =========================================================
-
-static void refresh_callback(GameUpdateResult state) {
-    if (state != GameUpdated) {
-        APP_LOG(APP_LOG_LEVEL_WARNING,
-                "Game refresh failed");
-
-        if (scoreWindow &&
-            window_stack_get_top_window() == scoreWindow) {
-            vibes_double_pulse();
-        }
-
-        return;
-    }
-
-    APP_LOG(APP_LOG_LEVEL_INFO,
-            "Game refreshed successfully");
-
-    if (!scoreWindow || !g_game) return;
-
-    // Destroy old TextLayers before another draw can use
-    // string pointers replaced by games-handler.c.
-    tear_down_ui();
-
-    // Rebuild both the text and the appropriate game layer.
-    // This also handles scheduled -> live transitions.
-    build_ui(scoreWindow);
-
-    if (s_score) {
-        layer_mark_dirty(s_score);
-    }
-
-    if (window_stack_get_top_window() == scoreWindow) {
-        vibes_short_pulse();
-    }
-}
 
 // =========================================================
 // BUILD UI
@@ -157,7 +119,12 @@ static void build_ui(Window *window) {
     const char *t1_score =
         g_game->team1.score ? g_game->team1.score : "";
 
-    bool is_scheduled = (t1_score[0] == '\0');
+    const char *t2_score =
+        g_game->team2.score ? g_game->team2.score : "";
+
+    // Use schedule_layer whenever neither side has a score (scheduled,
+    // postponed/canceled, or scoreless MMA matchups) so records remain prominent.
+    bool has_no_score = (t1_score[0] == '\0' && t2_score[0] == '\0');
 
     // -----------------------------------------------------
     // STATUS BAR AND HEADER
@@ -173,12 +140,8 @@ static void build_ui(Window *window) {
         );
     }
 
-#if defined(PBL_PLATFORM_APLITE)
-    s_header_data.icon = NULL;
-#else
     s_header_data.icon =
         image_cache_get_sport_icon(g_game->sport);
-#endif
 
     s_header_data.title =
         sport_get_name(g_game->sport);
@@ -589,8 +552,8 @@ static void build_ui(Window *window) {
 
     bounds.origin.y += header_height;
 
-    // Critical: reevaluate scheduled/live every rebuild.
-    s_score = is_scheduled
+    // Critical: reevaluate score/schedule layout on every rebuild.
+    s_score = has_no_score
         ? schedule_layer_create(bounds, g_game)
         : score_layer_create(bounds, g_game);
 
@@ -601,16 +564,16 @@ static void build_ui(Window *window) {
 #else
 
     // -----------------------------------------------------
-    // LEGACY PEBBLES
+    // LEGACY PEBBLES (BASALT / CHALK / DIORITE / FLINT)
     // -----------------------------------------------------
 
     bounds.origin.y +=
-        header_height + (is_scheduled ? 12 : 4);
+        header_height + (has_no_score ? 12 : 4);
 
     bounds.size.h -=
-        header_height + (is_scheduled ? 12 : 4);
+        header_height + (has_no_score ? 12 : 4);
 
-    s_score = is_scheduled
+    s_score = has_no_score
         ? schedule_layer_create(bounds, g_game)
         : score_layer_create(bounds, g_game);
 
@@ -755,10 +718,54 @@ static void tear_down_ui(void) {
 }
 
 // =========================================================
-// BREAKDOWN SUPPORT — EMERY / GABBRO
+// BREAKDOWN & REFRESH SUPPORT — EMERY / GABBRO
 // =========================================================
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+
+static void refresh_callback(GameUpdateResult state) {
+    if (state != GameUpdated) {
+        APP_LOG(APP_LOG_LEVEL_WARNING,
+                "Game refresh failed");
+
+        if (scoreWindow &&
+            window_stack_get_top_window() == scoreWindow) {
+            vibes_double_pulse();
+        }
+
+        return;
+    }
+
+    APP_LOG(APP_LOG_LEVEL_INFO,
+            "Game refreshed successfully");
+
+    if (!scoreWindow || !g_game || !s_ui_built ||
+        !window_stack_contains_window(scoreWindow)) {
+        return;
+    }
+
+    score_screen_reload_ui();
+
+    if (window_stack_get_top_window() == scoreWindow) {
+        vibes_short_pulse();
+    }
+}
+
+static bool is_final_status(const char *time_str) {
+    if (!time_str) return false;
+
+    if (strcmp(time_str, "Final") == 0 ||
+        strcmp(time_str, "FT") == 0) {
+        return true;
+    }
+
+    if (strncmp(time_str, "Final/", 6) == 0 ||
+        strncmp(time_str, "Final ", 6) == 0) {
+        return true;
+    }
+
+    return false;
+}
 
 static void on_breakdown_loaded(
     const char *breakdown_text
@@ -791,8 +798,11 @@ static void trigger_breakdown(void) {
 
     vibes_short_pulse();
 
-    const char *score =
+    const char *t1_score =
         g_game->team1.score ? g_game->team1.score : "";
+
+    const char *t2_score =
+        g_game->team2.score ? g_game->team2.score : "";
 
     const char *time =
         g_game->time ? g_game->time : "";
@@ -800,62 +810,82 @@ static void trigger_breakdown(void) {
     const char *details =
         g_game->details ? g_game->details : "";
 
+    const bool has_score =
+        t1_score[0] != '\0' || t2_score[0] != '\0';
+
     /*
      * Do not assume that an empty numeric score means the
      * event is scheduled.
      *
      * MMA fights can be Final without having a traditional
-     * team score, and other ESPN sports could behave similarly.
+     * team score, and postponed/canceled games also omit scores.
      */
-    const bool is_final =
-        strcmp(
-            time,
-            "Final"
-        ) == 0;
+    const bool is_final = is_final_status(time);
 
     const bool is_live =
-        strcmp(
-            details,
-            "LIVE"
-        ) == 0;
+        strcmp(details, "LIVE") == 0;
+
+    const bool is_postponed =
+        strcmp(details, "Postponed") == 0;
+
+    const bool is_canceled =
+        strcmp(details, "Canceled") == 0;
 
     const bool is_scheduled =
-        !score[0] &&
+        !has_score &&
         !is_final &&
-        !is_live;
-
+        !is_live &&
+        !is_postponed &&
+        !is_canceled;
 
     /*
-     * Truly scheduled games can use the information already
-     * available on the watch. This avoids an unnecessary
-     * ESPN request just to show team records.
+     * Scheduled, postponed, and canceled games can display clear
+     * status and team records directly from watch data without an
+     * unnecessary ESPN breakdown request.
      */
-    if (is_scheduled) {
+    if (is_scheduled || is_postponed || is_canceled) {
         static char s_pregame_buffer[128];
 
-        snprintf(
-            s_pregame_buffer,
-            sizeof(s_pregame_buffer),
-            "Match Scheduled\n%s\n\n"
-            "Team Records:\n%s: %s\n%s: %s",
+        const char *t1_name =
+            g_game->team1.name ? g_game->team1.name : "TBD";
 
-            time[0] ?
-                time : "TBA",
+        const char *t2_name =
+            g_game->team2.name ? g_game->team2.name : "TBD";
 
-            g_game->team1.name ?
-                g_game->team1.name : "TBD",
+        const char *t1_rec =
+            (g_game->team1.record && g_game->team1.record[0])
+                ? g_game->team1.record
+                : "N/A";
 
-            (g_game->team1.record &&
-             g_game->team1.record[0])
-                ? g_game->team1.record : "N/A",
+        const char *t2_rec =
+            (g_game->team2.record && g_game->team2.record[0])
+                ? g_game->team2.record
+                : "N/A";
 
-            g_game->team2.name ?
-                g_game->team2.name : "TBD",
-
-            (g_game->team2.record &&
-             g_game->team2.record[0])
-                ? g_game->team2.record : "N/A"
-        );
+        if (is_postponed || is_canceled) {
+            snprintf(
+                s_pregame_buffer,
+                sizeof(s_pregame_buffer),
+                "%s\n\nTeam Records:\n%s: %s\n%s: %s",
+                is_postponed ? "Match Postponed" : "Match Canceled",
+                t1_name,
+                t1_rec,
+                t2_name,
+                t2_rec
+            );
+        } else {
+            snprintf(
+                s_pregame_buffer,
+                sizeof(s_pregame_buffer),
+                "Match Scheduled\n%s\n\n"
+                "Team Records:\n%s: %s\n%s: %s",
+                time[0] ? time : "TBA",
+                t1_name,
+                t1_rec,
+                t2_name,
+                t2_rec
+            );
+        }
 
         show_breakdown_window(
             s_pregame_buffer,
@@ -865,12 +895,9 @@ static void trigger_breakdown(void) {
         return;
     }
 
-
     /*
-     * Live or completed events should request the real ESPN
-     * breakdown even when there is no traditional numeric score.
-     *
-     * This fixes MMA Final events in particular.
+     * Live or completed events request the full ESPN breakdown
+     * even when there is no traditional numeric score (e.g. MMA Final).
      */
     handle_request_breakdown(
         g_game,
@@ -911,10 +938,6 @@ static void deferred_action_menu(void *data) {
     if (window_stack_get_top_window() != scoreWindow) {
         return;
     }
-
-#if defined(PBL_PLATFORM_APLITE)
-    tear_down_ui();
-#endif
 
     game_action_menu_open(g_game);
 }
@@ -1073,19 +1096,25 @@ static void score_touch_handler(
     const TouchEvent *event,
     void *context
 ) {
-    if (!event || !scoreWindow || !g_game) {
+    if (!event ||
+        event->non_navigational ||
+        !scoreWindow ||
+        !g_game) {
         return;
     }
 
     if (event->type == TouchEvent_Touchdown) {
+        s_touch_active = true;
         s_touch_start_x = event->x;
         s_touch_start_y = event->y;
         return;
     }
 
-    if (event->type != TouchEvent_Liftoff) {
+    if (event->type != TouchEvent_Liftoff || !s_touch_active) {
         return;
     }
+
+    s_touch_active = false;
 
     int16_t dx = event->x - s_touch_start_x;
     int16_t dy = event->y - s_touch_start_y;
@@ -1160,6 +1189,7 @@ static void window_unload(Window *window) {
         app_timer_cancel(s_result_push_timer);
         s_result_push_timer = NULL;
     }
+    s_touch_active = false;
 #else
     if (s_action_menu_timer) {
         app_timer_cancel(s_action_menu_timer);
@@ -1168,6 +1198,7 @@ static void window_unload(Window *window) {
 #endif
 
     tear_down_ui();
+    g_game = NULL;
 }
 
 static void window_disappear(Window *window) {
@@ -1186,6 +1217,8 @@ static void window_disappear(Window *window) {
         s_touch_subscribed = false;
     }
 
+    s_touch_active = false;
+
     app_touch_navigation_enable(true);
 
 #else
@@ -1197,11 +1230,9 @@ static void window_disappear(Window *window) {
 }
 
 static void window_appear(Window *window) {
-#if defined(PBL_PLATFORM_APLITE)
-    build_ui(window);
-#endif
-
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    s_touch_active = false;
+
     if (touch_service_is_enabled() &&
         !s_touch_subscribed) {
 
@@ -1285,4 +1316,23 @@ void hide_score_screen(void) {
     handle_cancel_breakdown_request();
 
     window_stack_remove(scoreWindow, true);
+}
+
+void score_screen_reload_ui(void) {
+    if (!scoreWindow || !g_game || !s_ui_built ||
+        !window_stack_contains_window(scoreWindow)) {
+        return;
+    }
+
+    // Destroy old TextLayers before another draw can use
+    // string pointers replaced by games-handler.c.
+    tear_down_ui();
+
+    // Rebuild both the text and the appropriate game layer.
+    // This also handles scheduled -> live transitions.
+    build_ui(scoreWindow);
+
+    if (s_score) {
+        layer_mark_dirty(s_score);
+    }
 }

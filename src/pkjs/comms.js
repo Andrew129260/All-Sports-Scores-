@@ -1,36 +1,67 @@
 const models = require('./models');
 const storage = require('./storage');
 
-console.log("--- BUSTING CACHE: VERSION 113 ---");
+console.log("--- BUSTING CACHE: VERSION 114 ---");
 
 // Pebble watch-side Game IDs use signed 32-bit integers.
 const MAX_SIGNED_ID = 2147483647;
+
+// =========================================================
+// LEGACY FAVORITE ID NORMALIZATION
+// =========================================================
+
+function normalizeFavoriteTeamID(teamID) {
+    const parsedId = parseInt(teamID, 10);
+
+    // Legacy FIBA migration: 14,000,000 range -> 13,000,000 range.
+    if (
+        !isNaN(parsedId) &&
+        parsedId >= 14000000 &&
+        parsedId < 15000000
+    ) {
+        return String(parsedId - 1000000);
+    }
+
+    return String(teamID);
+}
 
 // =========================================================
 // GAME STATUS SORTING
 // =========================================================
 
 function getGameStatusWeight(game) {
+    const details = String(game.details || "")
+        .trim()
+        .toUpperCase();
+
+    // Primary check matching api.js normalization.
+    if (details === "LIVE") {
+        return 0;
+    }
+
+    // If api.js populated a non-LIVE details label (date, Postponed, etc.),
+    // treat the game as non-active.
+    if (details !== "") {
+        return 1;
+    }
+
+    // Fallback for any game objects without a details field.
     const time = String(game.time || "")
         .trim()
         .toLowerCase();
 
-    // Completed games
     const isFinal =
         time === "final" ||
         time === "ft" ||
         time.indexOf("final") !== -1;
 
-    // Scheduled games
     const isScheduled =
         time === "" ||
         time === "scheduled" ||
         time === "tba" ||
         time === "tbd" ||
-        time.indexOf("am") !== -1 ||
-        time.indexOf("pm") !== -1;
+        /\d\s*(am|pm)\b/.test(time);
 
-    // Active games first
     if (!isFinal && !isScheduled) {
         return 0;
     }
@@ -84,27 +115,43 @@ function sendGameList(requestID, games) {
         return;
     }
 
-    games.sort(function(a, b) {
-        const weightA = getGameStatusWeight(a);
-        const weightB = getGameStatusWeight(b);
+    let outgoingGames = games.slice();
 
-        if (weightA !== weightB) {
-            return weightA - weightB;
-        }
+    /*
+     * Single-sport feeds keep api.js's existing sort order (ascending for
+     * Current folders, descending for Past folders). When combining multiple
+     * sports in Favorites, sort the merged list live-first then
+     * chronologically before applying the watch payload cap.
+     */
+    const hasMultipleSports = outgoingGames.some(
+        g => g.sport !== outgoingGames[0].sport
+    );
 
-        const validA =
-            a.startTime instanceof Date &&
-            !isNaN(a.startTime.getTime());
+    if (hasMultipleSports) {
+        outgoingGames.sort(function(a, b) {
+            const weightA = getGameStatusWeight(a);
+            const weightB = getGameStatusWeight(b);
 
-        const validB =
-            b.startTime instanceof Date &&
-            !isNaN(b.startTime.getTime());
+            if (weightA !== weightB) {
+                return weightA - weightB;
+            }
 
-        if (!validA || !validB) return 0;
+            const validA =
+                a.startTime instanceof Date &&
+                !isNaN(a.startTime.getTime());
 
-        return a.startTime.getTime() -
-               b.startTime.getTime();
-    });
+            const validB =
+                b.startTime instanceof Date &&
+                !isNaN(b.startTime.getTime());
+
+            if (validA && !validB) return -1;
+            if (!validA && validB) return 1;
+            if (!validA && !validB) return 0;
+
+            return a.startTime.getTime() -
+                   b.startTime.getTime();
+        });
+    }
 
     const watchInfo =
         typeof Pebble !== 'undefined' &&
@@ -127,18 +174,18 @@ function sendGameList(requestID, games) {
         maxGames = 150;
     }
 
-    if (games.length > maxGames) {
+    if (outgoingGames.length > maxGames) {
         console.log(
             "Capping transmitted games at " + maxGames
         );
 
-        games = games.slice(0, maxGames);
+        outgoingGames = outgoingGames.slice(0, maxGames);
     }
 
     const initDict = {
         REQUEST_ID: requestID,
         SEND_GAME_LIST: models.gameslistdata.INIT_ARRAY,
-        SEND_GAME_ID: games.length
+        SEND_GAME_ID: outgoingGames.length
     };
 
     const favorites = storage.storedFavorites();
@@ -149,7 +196,7 @@ function sendGameList(requestID, games) {
         function() {
             sendGameListItem(
                 requestID,
-                games,
+                outgoingGames,
                 0,
                 favorites
             );
@@ -183,13 +230,15 @@ function sendGameListItem(
     const team1Favorite = favorites.some(
         favorite =>
             game.sport == favorite.sport &&
-            game.team1.id == favorite.teamID
+            String(game.team1.id) ===
+                normalizeFavoriteTeamID(favorite.teamID)
     );
 
     const team2Favorite = favorites.some(
         favorite =>
             game.sport == favorite.sport &&
-            game.team2.id == favorite.teamID
+            String(game.team2.id) ===
+                normalizeFavoriteTeamID(favorite.teamID)
     );
 
     const isLastItem =
@@ -335,13 +384,15 @@ function sendGameUpdate(requestID, game) {
     const team1Favorite = favorites.some(
         favorite =>
             game.sport == favorite.sport &&
-            game.team1.id == favorite.teamID
+            String(game.team1.id) ===
+                normalizeFavoriteTeamID(favorite.teamID)
     );
 
     const team2Favorite = favorites.some(
         favorite =>
             game.sport == favorite.sport &&
-            game.team2.id == favorite.teamID
+            String(game.team2.id) ===
+                normalizeFavoriteTeamID(favorite.teamID)
     );
 
     const dict = {
@@ -457,7 +508,7 @@ function sendFavoritesResult(requestID, result) {
     Pebble.sendAppMessage(
         {
             REQUEST_ID: requestID,
-            CONFIRM_FAVORITE: result
+            CONFIRM_FAVORITE: result ? 1 : 0
         },
 
         function() {},

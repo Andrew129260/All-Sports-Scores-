@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "pebble.h"
 #include "../../../image-cache.h"
 #include "games-menu.h"
@@ -21,7 +22,7 @@ static ProgressLayer *s_loading_progress;
 
 static ErrorLayer *s_error_layer;
 
-// Native text layers to bypass the crashing ErrorLayer for NoGames
+// Native text layers for Favorites empty state and Network/Bluetooth errors
 static TextLayer *s_empty_title_layer;
 static TextLayer *s_empty_sub_layer;
 
@@ -30,12 +31,180 @@ static Game *games;
 static Sport s_sport;
 static int s_league_index = -1;
 static bool refreshing;
+static bool s_window_loaded = false;
 static HeaderData s_header_data;
 
 static MenuIndex s_saved_scroll_pos = {0, 0};
 
 static AppTimer *s_push_timer = NULL;
 static Game *s_pending_game = NULL;
+
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+static bool s_error_touch_subscribed = false;
+static bool s_touch_active = false;
+static int16_t s_touch_start_x = 0;
+static int16_t s_touch_start_y = 0;
+#endif
+
+
+// =========================================================
+// FORWARD DECLARATIONS
+// =========================================================
+
+static void on_games_error(AppError error);
+static void refresh_games(Sport sport);
+static void error_click_config_provider(void *context);
+
+
+// =========================================================
+// ERROR / EMPTY SCREEN HELPERS
+// =========================================================
+
+static bool is_error_screen_active(void) {
+    return (s_error_layer != NULL ||
+            s_empty_title_layer != NULL ||
+            s_empty_sub_layer != NULL);
+}
+
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+static void error_touch_handler(const TouchEvent *event, void *context) {
+    if (!event ||
+        event->non_navigational ||
+        !s_window_loaded ||
+        !gamesWindow) {
+        return;
+    }
+
+    if (event->type == TouchEvent_Touchdown) {
+        s_touch_active = true;
+        s_touch_start_x = event->x;
+        s_touch_start_y = event->y;
+        return;
+    }
+
+    if (event->type != TouchEvent_Liftoff || !s_touch_active) {
+        return;
+    }
+
+    s_touch_active = false;
+
+    int16_t dx = event->x - s_touch_start_x;
+    int16_t dy = event->y - s_touch_start_y;
+
+    // Swiped Left-to-Right (Positive X) -> Go Back
+    if (dx > 40 && abs(dx) > abs(dy)) {
+        window_stack_pop(true);
+        return;
+    }
+
+    // Short tap anywhere on the error/empty screen -> Retry
+    if (abs(dx) < 15 && abs(dy) < 15 && !refreshing) {
+        vibes_short_pulse();
+        refresh_games(s_sport);
+    }
+}
+#endif
+
+static void enable_error_touch(void) {
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (!s_window_loaded || !gamesWindow ||
+        window_stack_get_top_window() != gamesWindow) {
+        return;
+    }
+
+    if (touch_service_is_enabled() && !s_error_touch_subscribed) {
+        s_touch_active = false;
+        app_touch_navigation_enable(false);
+        touch_service_subscribe(error_touch_handler, NULL);
+        s_error_touch_subscribed = true;
+    }
+#endif
+}
+
+static void disable_error_touch(void) {
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (s_error_touch_subscribed) {
+        touch_service_unsubscribe();
+        s_error_touch_subscribed = false;
+        app_touch_navigation_enable(true);
+    }
+    s_touch_active = false;
+#endif
+}
+
+static void error_select_click_handler(ClickRecognizerRef recognizer, void *context) {
+    if (!refreshing && s_window_loaded) {
+        refresh_games(s_sport);
+    }
+}
+
+static void error_click_config_provider(void *context) {
+    window_single_click_subscribe(BUTTON_ID_SELECT, error_select_click_handler);
+}
+
+static void create_native_status_screen(
+    Layer *window_layer,
+    const char *title_text,
+    const char *sub_text,
+    int sub_height
+) {
+    GRect bounds = layer_get_bounds(window_layer);
+
+#if defined(PBL_ROUND)
+    int top_y = STATUS_BAR_LAYER_HEIGHT;
+#else
+    int top_y = s_header
+        ? layer_get_bounds((Layer *)s_header).size.h
+        : STATUS_BAR_LAYER_HEIGHT;
+#endif
+
+    int horz_pad = PBL_IF_ROUND_ELSE(24, 8);
+    int usable_h = bounds.size.h - top_y;
+    int title_h = 24;
+    int total_h = title_h + 4 + sub_height;
+    int start_y = top_y + (usable_h - total_h) / 2;
+
+    if (start_y < top_y + 4) {
+        start_y = top_y + 4;
+    }
+
+    GRect title_bounds = GRect(
+        horz_pad,
+        start_y,
+        bounds.size.w - (horz_pad * 2),
+        title_h
+    );
+
+    s_empty_title_layer = text_layer_create(title_bounds);
+
+    if (s_empty_title_layer) {
+        text_layer_set_font(s_empty_title_layer, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
+        text_layer_set_text_alignment(s_empty_title_layer, GTextAlignmentCenter);
+        text_layer_set_background_color(s_empty_title_layer, GColorClear);
+        text_layer_set_text_color(s_empty_title_layer, GColorBlack);
+        text_layer_set_text(s_empty_title_layer, title_text);
+        layer_add_child(window_layer, text_layer_get_layer(s_empty_title_layer));
+    }
+
+    GRect sub_bounds = GRect(
+        horz_pad,
+        start_y + title_h + 4,
+        bounds.size.w - (horz_pad * 2),
+        sub_height
+    );
+
+    s_empty_sub_layer = text_layer_create(sub_bounds);
+
+    if (s_empty_sub_layer) {
+        text_layer_set_font(s_empty_sub_layer, fonts_get_system_font(FONT_KEY_GOTHIC_14));
+        text_layer_set_text_alignment(s_empty_sub_layer, GTextAlignmentCenter);
+        text_layer_set_overflow_mode(s_empty_sub_layer, GTextOverflowModeWordWrap);
+        text_layer_set_background_color(s_empty_sub_layer, GColorClear);
+        text_layer_set_text_color(s_empty_sub_layer, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
+        text_layer_set_text(s_empty_sub_layer, sub_text);
+        layer_add_child(window_layer, text_layer_get_layer(s_empty_sub_layer));
+    }
+}
 
 
 // =========================================================
@@ -79,36 +248,60 @@ static void clear_temporary_ui(void) {
 // GAME LOAD CALLBACKS
 // =========================================================
 
-static void on_games_error(AppError error);
-
 static void on_games_loaded(int loaded_game_count, Game *loaded_games) {
+    if (!s_window_loaded || !gamesWindow) return;
+
+    if (loaded_game_count == 0) {
+        on_games_error(NoGames);
+        return;
+    }
+
+    if (loaded_game_count < 0 || !loaded_games) {
+        on_games_error(NetworkError);
+        return;
+    }
+
     game_count = loaded_game_count;
     games = loaded_games;
+    refreshing = false;
 
+    disable_error_touch();
     clear_temporary_ui();
 
-    if (game_count > 0 && games != NULL) {
-        refreshing = false;
+    if (s_menu_layer != NULL) {
+        // Unhide the menu layer and restore MenuLayer button control.
+        layer_set_hidden(menu_layer_get_layer(s_menu_layer), false);
+        menu_layer_reload_data(s_menu_layer);
 
-        if (s_menu_layer != NULL) {
-            // Unhide the menu layer when successful games arrive
-            layer_set_hidden(menu_layer_get_layer(s_menu_layer), false);
-            menu_layer_reload_data(s_menu_layer);
+        // Restore the saved position after the new game list is loaded.
+        MenuIndex restore_index = s_saved_scroll_pos;
+        restore_index.section = 0;
+
+        // Clamp the selection if the new list contains fewer games.
+        if (restore_index.row >= (uint16_t)game_count) {
+            restore_index.row = (uint16_t)(game_count - 1);
         }
-    } else if (game_count == 0) {
-        on_games_error(NoGames);
+
+        menu_layer_set_selected_index(
+            s_menu_layer,
+            restore_index,
+            MenuRowAlignCenter,
+            false
+        );
+
+        menu_layer_set_click_config_onto_window(s_menu_layer, gamesWindow);
     }
 }
 
 
 static void on_games_error(AppError error) {
+    if (!s_window_loaded || !gamesWindow) return;
+
     game_count = 0;
     games = NULL;
     refreshing = false;
 
     clear_temporary_ui();
-
-    if (!gamesWindow) return;
 
     Layer *window_layer = window_get_root_layer(gamesWindow);
     if (!window_layer) return;
@@ -117,39 +310,19 @@ static void on_games_error(AppError error) {
     GRect bounds = layer_get_bounds(window_layer);
 
     if (error == NoGames && s_sport == Favorites) {
-        // Build the rich layout natively ONLY for the Favorites instructions
-        GRect title_bounds = GRect(10, bounds.size.h / 2 - 30, bounds.size.w - 20, 28);
-        s_empty_title_layer = text_layer_create(title_bounds);
-
-        if (s_empty_title_layer) {
-            text_layer_set_font(s_empty_title_layer, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
-            text_layer_set_text_alignment(s_empty_title_layer, GTextAlignmentCenter);
-            text_layer_set_background_color(s_empty_title_layer, GColorClear);
-            text_layer_set_text_color(s_empty_title_layer, PBL_IF_COLOR_ELSE(GColorBlack, GColorBlack));
-            text_layer_set_text(s_empty_title_layer, "No Favorites");
-            layer_add_child(window_layer, text_layer_get_layer(s_empty_title_layer));
-        }
-
-        // Expanded height to 60 so the longer text doesn't clip on wrapping
-        GRect sub_bounds = GRect(10, bounds.size.h / 2 - 2, bounds.size.w - 20, 60);
-        s_empty_sub_layer = text_layer_create(sub_bounds);
-
-        if (s_empty_sub_layer) {
-            text_layer_set_font(s_empty_sub_layer, fonts_get_system_font(FONT_KEY_GOTHIC_14));
-            text_layer_set_text_alignment(s_empty_sub_layer, GTextAlignmentCenter);
-            text_layer_set_background_color(s_empty_sub_layer, GColorClear);
-            text_layer_set_text_color(s_empty_sub_layer, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
-
+        // Favorites empty-state instructions
+        create_native_status_screen(
+            window_layer,
+            "No Favorites",
             #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
-            text_layer_set_text(s_empty_sub_layer, "Add teams by tapping the star to follow and see active games");
+            "Add teams by tapping the star to follow and see active games",
             #else
-            text_layer_set_text(s_empty_sub_layer, "Add teams to see active games");
+            "Add teams to see active games",
             #endif
-
-            layer_add_child(window_layer, text_layer_get_layer(s_empty_sub_layer));
-        }
-    } else {
-        // True network errors AND standard league "NoGames" use the traditional ErrorLayer
+            64
+        );
+    } else if (error == NoGames) {
+        // Standard league "No Games" screen via ErrorLayer
         GRect error_layer_bounds = GRect(
             PBL_IF_ROUND_ELSE(24, 8),
             bounds.size.h / 2 - PBL_IF_ROUND_ELSE(24, 36),
@@ -163,13 +336,40 @@ static void on_games_error(AppError error) {
             layer_add_child(window_layer, (Layer *)s_error_layer);
             error_layer_set_error(s_error_layer, error, s_sport);
         }
+    } else {
+        // Bluetooth disconnect, timeout, or ESPN network error
+        create_native_status_screen(
+            window_layer,
+            "Network Error",
+            #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+            "Lost Bluetooth connection or poor mobile signal.\nTap or press Select to retry",
+            #else
+            "Lost Bluetooth connection or poor mobile signal.\nPress Select to retry",
+            #endif
+            84
+        );
     }
 
-    // Hide the empty menu so the error layer or native text sits perfectly on the background
+    // Hide the empty menu and bind Select + Touch retry handlers
     if (s_menu_layer != NULL) {
         layer_set_hidden(menu_layer_get_layer(s_menu_layer), true);
         menu_layer_reload_data(s_menu_layer);
     }
+
+    window_set_click_config_provider(gamesWindow, error_click_config_provider);
+    enable_error_touch();
+}
+
+
+// =========================================================
+// MENU SCROLL POSITION
+// =========================================================
+
+static void save_menu_scroll_position(void) {
+    if (!s_menu_layer) return;
+
+    s_saved_scroll_pos = menu_layer_get_selected_index(s_menu_layer);
+    s_saved_scroll_pos.section = 0;
 }
 
 
@@ -178,13 +378,30 @@ static void on_games_error(AppError error) {
 // =========================================================
 
 static void refresh_games(Sport sport) {
+    if (!gamesWindow) return;
+
+    // Preserve the current selection before clearing the game list.
+    save_menu_scroll_position();
+
+    disable_error_touch();
+
+    // Cancel any pending score-screen navigation before starting a refresh.
+    if (s_push_timer) {
+        app_timer_cancel(s_push_timer);
+        s_push_timer = NULL;
+    }
+
     s_pending_game = NULL;
     refreshing = true;
     game_count = 0;
+    games = NULL;
 
     if (s_menu_layer != NULL) {
+        layer_set_hidden(menu_layer_get_layer(s_menu_layer), true);
         menu_layer_reload_data(s_menu_layer);
     }
+
+    window_set_click_config_provider(gamesWindow, error_click_config_provider);
 
     clear_temporary_ui();
 
@@ -238,6 +455,39 @@ static void refresh_games(Sport sport) {
     }
 
     handle_request_games(sport, s_league_index, on_games_loaded, on_games_error);
+}
+
+
+// =========================================================
+// HEADER REFRESH (FOR WINDOW REUSE)
+// =========================================================
+
+static void refresh_header_ui(Window *window) {
+#if !defined(PBL_ROUND)
+    if (!window) return;
+    Layer *window_layer = window_get_root_layer(window);
+    if (!window_layer) return;
+
+    if (s_header) {
+        layer_remove_from_parent((Layer *)s_header);
+        layer_destroy((Layer *)s_header);
+        s_header = NULL;
+    }
+
+    GRect bounds = layer_get_bounds(window_layer);
+    s_header_data.title = sport_get_name(s_sport);
+    s_header_data.info = NULL;
+    s_header_data.under_status_bar = true;
+    s_header_data.icon = image_cache_get_sport_icon(s_sport);
+
+    s_header = create_header_layer(bounds, s_header_data);
+    if (s_header) {
+        layer_add_child(window_layer, (Layer *)s_header);
+        if (s_status_bar) {
+            layer_add_child(window_layer, status_bar_layer_get_layer(s_status_bar));
+        }
+    }
+#endif
 }
 
 
@@ -307,16 +557,12 @@ static void menu_cell_game_large_draw(GContext *ctx, const Layer *cell_layer, bo
     int vert_padding = PBL_IF_ROUND_ELSE(4, 0);
     int screen_w = cell_bounds.size.w;
 
-#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
-    int name_width = 75;
-    int score_width = 100;
-#elif defined(PBL_PLATFORM_CHALK)
-    int name_width = 65;
-    int score_width = 75;
-#else
-    int name_width = 56;
-    int score_width = 64;
-#endif
+    // Reserve 16 px across name/score so text rectangles never overlap and the
+    // possession dot has clearance from both edges.
+    int avail_w = screen_w - horz_padding - right_padding - 16;
+    if (avail_w < 60) avail_w = 60;
+    int name_width = (avail_w * 45) / 100;
+    int score_width = avail_w - name_width;
 
     const char *t1_name = game->team1.name ? game->team1.name : "";
     const char *t2_name = game->team2.name ? game->team2.name : "";
@@ -367,10 +613,15 @@ static void menu_draw_row_callback(GContext *ctx, const Layer *cell_layer, MenuI
 // =========================================================
 
 static void push_score_screen_callback(void *data) {
-    if (s_pending_game != NULL) {
+    s_push_timer = NULL;
+
+    if (s_window_loaded &&
+        gamesWindow != NULL &&
+        window_stack_get_top_window() == gamesWindow &&
+        games != NULL &&
+        s_pending_game != NULL) {
         show_score_screen(s_pending_game);
     }
-    s_push_timer = NULL;
 }
 
 static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, void *callback_context) {
@@ -383,6 +634,9 @@ static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, v
                 s_push_timer = NULL;
             }
             s_push_timer = app_timer_register(100, push_score_screen_callback, NULL);
+            if (!s_push_timer) {
+                push_score_screen_callback(NULL);
+            }
         }
     } else if (!refreshing) {
         refresh_games(s_sport);
@@ -433,12 +687,17 @@ static void build_menu_layer(Window *window) {
     });
 
     menu_layer_set_highlight_colors(s_menu_layer, GColorDukeBlue, GColorWhite);
-    menu_layer_set_click_config_onto_window(s_menu_layer, window);
     layer_add_child(window_layer, menu_layer_get_layer(s_menu_layer));
 
-    if (game_count > 0) {
-        menu_layer_reload_data(s_menu_layer);
-        menu_layer_set_selected_index(s_menu_layer, s_saved_scroll_pos, MenuRowAlignCenter, false);
+    if (refreshing || is_error_screen_active()) {
+        layer_set_hidden(menu_layer_get_layer(s_menu_layer), true);
+        window_set_click_config_provider(window, error_click_config_provider);
+    } else {
+        menu_layer_set_click_config_onto_window(s_menu_layer, window);
+        if (game_count > 0) {
+            menu_layer_reload_data(s_menu_layer);
+            menu_layer_set_selected_index(s_menu_layer, s_saved_scroll_pos, MenuRowAlignCenter, false);
+        }
     }
 }
 
@@ -460,6 +719,8 @@ static void initialise_ui(Window *window) {
     Layer *window_layer = window_get_root_layer(window);
     if (!window_layer) return;
 
+    s_window_loaded = true;
+
     s_status_bar = status_bar_layer_create();
 
     if (s_status_bar) {
@@ -471,12 +732,7 @@ static void initialise_ui(Window *window) {
     s_header_data.title = sport_get_name(s_sport);
     s_header_data.info = NULL;
     s_header_data.under_status_bar = true;
-
-#if !defined(PBL_PLATFORM_APLITE)
     s_header_data.icon = image_cache_get_sport_icon(s_sport);
-#else
-    s_header_data.icon = NULL;
-#endif
 
     s_header = create_header_layer(bounds, s_header_data);
     if (s_header) {
@@ -493,13 +749,20 @@ static void initialise_ui(Window *window) {
 }
 
 static void destroy_ui(Window *window) {
+    disable_error_touch();
+    s_window_loaded = false;
+
     if (s_push_timer) {
         app_timer_cancel(s_push_timer);
         s_push_timer = NULL;
     }
 
     s_pending_game = NULL;
+    refreshing = false;
+    game_count = 0;
+    games = NULL;
 
+    handle_clear_games();
     destroy_menu_layer();
     clear_temporary_ui();
 
@@ -522,15 +785,21 @@ static void destroy_ui(Window *window) {
 // =========================================================
 
 static void window_appear(Window *window) {
-#if defined(PBL_PLATFORM_APLITE)
-    build_menu_layer(window);
-#endif
+    if (s_loading_progress && refreshing) {
+        progress_layer_set_hidden(s_loading_progress, false);
+    }
+
+    if (!refreshing && is_error_screen_active()) {
+        enable_error_touch();
+    }
 }
 
 static void window_disappear(Window *window) {
-#if defined(PBL_PLATFORM_APLITE)
-    destroy_menu_layer();
-#endif
+    disable_error_touch();
+
+    if (s_loading_progress) {
+        progress_layer_set_hidden(s_loading_progress, true);
+    }
 }
 
 static void window_load(Window *window) {
@@ -547,7 +816,9 @@ static void window_unload(Window *window) {
 // =========================================================
 
 void show_games_menu(Sport sport, int league_index) {
-    if (s_sport != sport || s_league_index != league_index) {
+    bool league_changed = (s_sport != sport || s_league_index != league_index);
+
+    if (league_changed) {
         s_saved_scroll_pos.section = 0;
         s_saved_scroll_pos.row = 0;
     }
@@ -571,9 +842,41 @@ void show_games_menu(Sport sport, int league_index) {
         });
     }
 
-    if (window_stack_get_top_window() != gamesWindow) {
-        window_stack_push(gamesWindow, true);
+    if (window_stack_get_top_window() == gamesWindow) {
+        if (s_window_loaded) {
+            if (s_push_timer) {
+                app_timer_cancel(s_push_timer);
+                s_push_timer = NULL;
+            }
+
+            refresh_header_ui(gamesWindow);
+
+            if (s_menu_layer && league_changed) {
+                menu_layer_set_selected_index(
+                    s_menu_layer,
+                    s_saved_scroll_pos,
+                    MenuRowAlignTop,
+                    false
+                );
+            }
+
+            refresh_games(s_sport);
+        }
+        return;
     }
+
+    if (window_stack_contains_window(gamesWindow)) {
+        window_stack_remove(gamesWindow, false);
+    }
+
+    // Removing the old window can save its previous selection
+    // during destruction. Reset again when changing leagues.
+    if (league_changed) {
+        s_saved_scroll_pos.section = 0;
+        s_saved_scroll_pos.row = 0;
+    }
+
+    window_stack_push(gamesWindow, true);
 }
 
 void hide_games_menu(void) {

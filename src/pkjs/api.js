@@ -40,13 +40,22 @@
 const models = require('./models');
 const storage = require('./storage');
 const utils = require('./utils');
-const mock = require('./mock');
-
-const DEBUG_MOCK = false;
 
 const MAX_GAMES_DEFAULT = 50;
 const MAX_GAMES_APLITE = 5;
 const MAX_GAMES_HIGH_MEMORY = 150;
+
+
+/*
+ * Format a Date object using the phone's local calendar date (YYYYMMDD) so
+ * evening Past-folder requests do not shift into the next UTC day.
+ */
+function formatLocalDateYYYYMMDD(date) {
+    const month = ("0" + (date.getMonth() + 1)).slice(-2);
+    const day = ("0" + date.getDate()).slice(-2);
+
+    return String(date.getFullYear()) + month + day;
+}
 
 
 /*
@@ -241,6 +250,7 @@ const LEAGUE_OFFSETS = {
 
 
 let s_timeline_sync_timer = null;
+let s_timeline_sync_gen = 0;
 
 
 // =========================================================
@@ -668,7 +678,28 @@ function getGameBreakdown(
     let req = new XMLHttpRequest();
     req.open('GET', url);
 
+    let isTimeout = false;
+
+    let watchdog = setTimeout(function() {
+        isTimeout = true;
+
+        try {
+            req.abort();
+        } catch (e) {}
+
+        sendCallback({
+            "LOAD_BREAKDOWN": "Connection Timed Out",
+            "REQUEST_ID": requestId
+        });
+    }, 10000);
+
     req.onload = function() {
+        if (isTimeout) {
+            return;
+        }
+
+        clearTimeout(watchdog);
+
         if (req.status === 200) {
             try {
                 let breakdownText =
@@ -946,6 +977,12 @@ function getGameBreakdown(
     };
 
     req.onerror = function() {
+        if (isTimeout) {
+            return;
+        }
+
+        clearTimeout(watchdog);
+
         sendCallback({
             "LOAD_BREAKDOWN": "Connection Error",
             "REQUEST_ID": requestId
@@ -1266,11 +1303,6 @@ function getGamesForSport(
     onError,
     favoriteTeamIDs
 ) {
-    if (DEBUG_MOCK) {
-        onLoad(mock.nfl);
-        return;
-    }
-
     let endpoints = getEndpointsForSport(sport);
 
     let allGames = [];
@@ -1341,7 +1373,7 @@ function getGamesForSport(
                 /*
                  * Past Tennis / IPL / MLC:
                  *
-                 * Use individual dates rather than a YYYYMMDD-YYYYMMDD
+                 * Use individual local dates rather than a YYYYMMDD-YYYYMMDD
                  * range because ESPN's range support is inconsistent.
                  *
                  * Current owns roughly the newest 48 hours. Past owns
@@ -1351,10 +1383,7 @@ function getGamesForSport(
                     let day = new Date();
                     day.setDate(day.getDate() - dayOffset);
 
-                    let dayString = day
-                        .toISOString()
-                        .slice(0, 10)
-                        .replace(/-/g, '');
+                    let dayString = formatLocalDateYYYYMMDD(day);
 
                     let params = baseParams;
                     params += (params === "" ? "" : "&") + "dates=" + dayString;
@@ -1551,7 +1580,10 @@ function getGamesForSport(
                             };
 
                             sportsData.events.forEach(event => {
-                                if (event.competitions) {
+                                if (
+                                    event.competitions &&
+                                    event.competitions.length > 0
+                                ) {
                                     event.competitions.forEach(comp =>
                                         processCompetition(comp, event)
                                     );
@@ -2107,6 +2139,8 @@ function getGamesForSport(
                     );
 
                     if (headerReq.status == 200) {
+                        let discoverySucceeded = false;
+
                         try {
                             let headerData = JSON.parse(
                                 headerReq.responseText
@@ -2116,18 +2150,31 @@ function getGamesForSport(
                                 headerData.sports &&
                                 headerData.sports.length > 0
                             ) {
-                                let activeLeagues =
-                                    headerData.sports[0].leagues || [];
+                                const activeLeagues = Array.isArray(
+                                    headerData.sports[0].leagues
+                                )
+                                    ? headerData.sports[0].leagues
+                                    : [];
+
+                                const usableLeagues = activeLeagues.filter(
+                                    league =>
+                                        league &&
+                                        league.id !== undefined &&
+                                        league.id !== null &&
+                                        String(league.id).trim() !== ""
+                                );
+
+                                discoverySucceeded = usableLeagues.length > 0;
 
                                 console.log(
                                     "[ESPN DISCOVERY] " +
                                     sportString +
                                     " active leagues=" +
-                                    activeLeagues.length
+                                    usableLeagues.length
                                 );
 
                                 if (sport == models.sports.CRICKET) {
-                                    saveCricketSeriesCache(activeLeagues);
+                                    saveCricketSeriesCache(usableLeagues);
 
                                     /*
                                      * For Past, use the merged
@@ -2138,11 +2185,7 @@ function getGamesForSport(
                                     }
                                 }
 
-                                activeLeagues.forEach(league => {
-                                    if (!league.id) {
-                                        return;
-                                    }
-
+                                usableLeagues.forEach(league => {
                                     let leagueIdentifier =
                                         sport == models.sports.CRICKET
                                             ? league.id
@@ -2196,6 +2239,7 @@ function getGamesForSport(
                             }
 
                         } catch (e) {
+                            discoverySucceeded = false;
                             console.log("[ESPN HEADER PARSE ERROR] " + e);
                         }
 
@@ -2203,10 +2247,12 @@ function getGamesForSport(
                             "[ESPN DISCOVERY COMPLETE] " +
                             sportString +
                             " tasks=" +
-                            fetchTasks.length
+                            fetchTasks.length +
+                            " ok=" +
+                            discoverySucceeded
                         );
 
-                        finishHeaderDiscovery(false);
+                        finishHeaderDiscovery(!discoverySucceeded);
                         return;
                     }
 
@@ -2810,7 +2856,7 @@ function insertUserPin(pin) {
             Pebble.insertTimelinePin(pin);
 
             console.log(
-                "Local pin successfully pushed to OS: " + pin.id
+                "[TIMELINE] Pin insertion requested: " + pin.id
             );
 
             return true;
@@ -2832,10 +2878,37 @@ function insertUserPin(pin) {
 // TIMELINE FAVORITES SYNC
 // =========================================================
 
+function queryTimelinePermission(callback) {
+    if (
+        typeof Pebble !== 'undefined' &&
+        Pebble.permissions &&
+        typeof Pebble.permissions.query === 'function'
+    ) {
+        try {
+            Pebble.permissions.query("Timeline").then(
+                function(state) {
+                    callback(state);
+                },
+                function() {
+                    callback("legacy");
+                }
+            );
+            return;
+        } catch (e) {
+            console.log("[TIMELINE] Permission query error: " + e);
+        }
+    }
+
+    callback("legacy");
+}
+
+
 function updateTimelinePins(games) {
     /*
      * Only one Timeline sync loop should exist at a time.
      */
+    const syncGen = ++s_timeline_sync_gen;
+
     if (s_timeline_sync_timer) {
         clearInterval(s_timeline_sync_timer);
         s_timeline_sync_timer = null;
@@ -2926,50 +2999,87 @@ function updateTimelinePins(games) {
         return;
     }
 
-    let index = 0;
-
-    /*
-     * Space local Timeline inserts one second apart.
-     */
-    s_timeline_sync_timer = setInterval(function() {
-        if (index >= pinsToPush.length) {
-            clearInterval(s_timeline_sync_timer);
-            s_timeline_sync_timer = null;
-
-            /*
-             * Bound localStorage growth.
-             */
-            let keys = Object.keys(pushedPins);
-
-            if (keys.length > 100) {
-                let newPushedPins = {};
-
-                keys.slice(-100).forEach(key => {
-                    newPushedPins[key] = pushedPins[key];
-                });
-
-                pushedPins = newPushedPins;
-            }
-
-            try {
-                localStorage.setItem(
-                    "pushed_pins_v4",
-                    JSON.stringify(pushedPins)
-                );
-            } catch (e) {}
-
-            console.log("Timeline background sync complete.");
+    queryTimelinePermission(function(state) {
+        if (syncGen !== s_timeline_sync_gen) {
             return;
         }
 
-        let item = pinsToPush[index];
-
-        if (insertUserPin(item.pin)) {
-            pushedPins[item.pin.id] = item.iso;
+        if (state === "denied") {
+            console.log("[TIMELINE] Permission denied; skipping pin sync.");
+            return;
         }
 
-        index++;
-    }, 1000);
+        /*
+         * If awaiting user approval, trigger one pin insert so the Pebble app
+         * prompts for Timeline permission, but do NOT cache it in pushed_pins_v4
+         * until state resolves to "granted".
+         */
+        if (state === "prompt") {
+            console.log("[TIMELINE] Permission prompt pending; requesting approval.");
+            insertUserPin(pinsToPush[0].pin);
+            return;
+        }
+
+        let index = 0;
+
+        /*
+         * Space local Timeline inserts one second apart.
+         */
+        const timer = setInterval(function() {
+            if (syncGen !== s_timeline_sync_gen) {
+                clearInterval(timer);
+
+                if (s_timeline_sync_timer === timer) {
+                    s_timeline_sync_timer = null;
+                }
+
+                return;
+            }
+
+            if (index >= pinsToPush.length) {
+                clearInterval(timer);
+
+                if (s_timeline_sync_timer === timer) {
+                    s_timeline_sync_timer = null;
+                }
+
+                /*
+                 * Bound localStorage growth.
+                 */
+                let keys = Object.keys(pushedPins);
+
+                if (keys.length > 100) {
+                    let newPushedPins = {};
+
+                    keys.slice(-100).forEach(key => {
+                        newPushedPins[key] = pushedPins[key];
+                    });
+
+                    pushedPins = newPushedPins;
+                }
+
+                try {
+                    localStorage.setItem(
+                        "pushed_pins_v4",
+                        JSON.stringify(pushedPins)
+                    );
+                } catch (e) {}
+
+                console.log("Timeline background sync complete.");
+                return;
+            }
+
+            let item = pinsToPush[index];
+
+            if (insertUserPin(item.pin)) {
+                pushedPins[item.pin.id] = item.iso;
+            }
+
+            index++;
+        }, 1000);
+
+        s_timeline_sync_timer = timer;
+    });
 }
 
 
@@ -2978,9 +3088,13 @@ function updateTimelinePins(games) {
 // =========================================================
 
 Pebble.addEventListener('appmessage', function(e) {
-    let dict = e.payload;
+    let dict = e && e.payload;
 
-    if (dict.REQUEST_BREAKDOWN) {
+    if (
+        dict &&
+        dict.REQUEST_BREAKDOWN !== undefined &&
+        dict.REQUEST_BREAKDOWN !== null
+    ) {
         let sport = dict.REQUEST_BREAKDOWN;
 
         /*

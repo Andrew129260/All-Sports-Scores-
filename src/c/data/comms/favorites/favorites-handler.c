@@ -48,6 +48,26 @@ static int32_t get_dict_int_safe(
     return default_val;
 }
 
+static void finish_favorite_request(FavoriteChangeResult result) {
+    if (s_timeout_timer) {
+        app_timer_cancel(s_timeout_timer);
+        s_timeout_timer = NULL;
+    }
+
+    FavoriteChangeCallback callback = s_callback;
+    int team_id = s_favoriting_team_id;
+
+    s_callback = NULL;
+    s_favoriting_game = NULL;
+    s_favoriting_game_id = 0;
+    s_favoriting_team_id = -1;
+    current_request = -1;
+
+    if (callback) {
+        callback(team_id, result);
+    }
+}
+
 static void favorite_timeout_callback(void *data) {
     s_timeout_timer = NULL;
 
@@ -60,18 +80,7 @@ static void favorite_timeout_callback(void *data) {
         "Favorite request timed out"
     );
 
-    FavoriteChangeCallback callback = s_callback;
-    int team_id = s_favoriting_team_id;
-
-    s_callback = NULL;
-    s_favoriting_game = NULL;
-    s_favoriting_game_id = 0;
-    s_favoriting_team_id = -1;
-    current_request = -1;
-
-    if (callback) {
-        callback(team_id, FavoriteChangeFailed);
-    }
+    finish_favorite_request(FavoriteChangeFailed);
 }
 
 void handle_request_change_favorite(
@@ -144,21 +153,7 @@ void handle_request_change_favorite(
                     "Failed to create favorite timeout timer"
                 );
 
-                FavoriteChangeCallback failed_callback = s_callback;
-                int failed_team_id = s_favoriting_team_id;
-
-                s_callback = NULL;
-                s_favoriting_game = NULL;
-                s_favoriting_game_id = 0;
-                s_favoriting_team_id = -1;
-                current_request = -1;
-
-                if (failed_callback) {
-                    failed_callback(
-                        failed_team_id,
-                        FavoriteChangeFailed
-                    );
-                }
+                finish_favorite_request(FavoriteChangeFailed);
             }
         }
     } else {
@@ -175,11 +170,6 @@ void handle_favorite_change_result(DictionaryIterator *iter) {
     // If phone is sending favorites from a stale request, discard it.
     if (request_id != current_request) {
         return;
-    }
-
-    if (s_timeout_timer) {
-        app_timer_cancel(s_timeout_timer);
-        s_timeout_timer = NULL;
     }
 
     int32_t raw_result = get_dict_int_safe(
@@ -199,6 +189,7 @@ void handle_favorite_change_result(DictionaryIterator *iter) {
 
     if (result != FavoriteChangeFailed &&
         s_favoriting_game != NULL &&
+        s_favoriting_game_id != 0 &&
         s_favoriting_game->id == s_favoriting_game_id) {
         bool is_favorite = (result == FavoriteAdded);
 
@@ -210,16 +201,23 @@ void handle_favorite_change_result(DictionaryIterator *iter) {
         }
     }
 
-    FavoriteChangeCallback callback = s_callback;
-    int team_id = s_favoriting_team_id;
+    finish_favorite_request(result);
+}
 
-    s_callback = NULL;
-    s_favoriting_game = NULL;
-    s_favoriting_game_id = 0;
-    s_favoriting_team_id = -1;
-    current_request = -1;
+void handle_favorite_outbox_failed(DictionaryIterator *iter) {
+    if (!iter || current_request == -1) return;
 
-    if (callback) {
-        callback(team_id, result);
+    int request_id = get_dict_int_safe(iter, MESSAGE_KEY_REQUEST_ID, -1);
+
+    if (!dict_find(iter, MESSAGE_KEY_ADD_FAVORITE_SPORT) ||
+        request_id != current_request) {
+        return;
     }
+
+    APP_LOG(
+        APP_LOG_LEVEL_ERROR,
+        "Favorite outbox delivery failed"
+    );
+
+    finish_favorite_request(FavoriteChangeFailed);
 }

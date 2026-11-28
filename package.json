@@ -265,7 +265,6 @@
         },
         "sdkVersion": "3",
         "targetPlatforms": [
-            "aplite",
             "basalt",
             "chalk",
             "diorite",
@@ -289,5 +288,5 @@
             "watchface": false
         }
     },
-    "version": "10.2.0"
+    "version": "10.3.0"
 }

@@ -36,32 +36,22 @@ static void inbox_received_callback(
         "Received JS message"
     );
 
-    if (dict_find(iter, MESSAGE_KEY_READY)) {
+    if (dict_find(iter, MESSAGE_KEY_SEND_GAME_LIST)) {
+        handle_games_recieved(iter);
+    } else if (dict_find(iter, MESSAGE_KEY_SEND_GAME_UPDATE)) {
+        handle_game_update_recieved(iter);
+    } else if (dict_find(iter, MESSAGE_KEY_LOAD_BREAKDOWN)) {
+        handle_breakdown_received(iter);
+    } else if (dict_find(iter, MESSAGE_KEY_CONFIRM_FAVORITE)) {
+        handle_favorite_change_result(iter);
+    } else if (dict_find(iter, MESSAGE_KEY_READY)) {
         s_js_ready = true;
 
         APP_LOG(
             APP_LOG_LEVEL_DEBUG,
             "JS Ready"
         );
-    }
-
-    if (dict_find(iter, MESSAGE_KEY_SEND_GAME_LIST)) {
-        handle_games_recieved(iter);
-    }
-
-    if (dict_find(iter, MESSAGE_KEY_SEND_GAME_UPDATE)) {
-        handle_game_update_recieved(iter);
-    }
-
-    if (dict_find(iter, MESSAGE_KEY_LOAD_BREAKDOWN)) {
-        handle_breakdown_received(iter);
-    }
-
-    if (dict_find(iter, MESSAGE_KEY_CONFIRM_FAVORITE)) {
-        handle_favorite_change_result(iter);
-    }
-
-    if (dict_find(iter, MESSAGE_KEY_CONFIG_SHOW_RECORDS)) {
+    } else if (dict_find(iter, MESSAGE_KEY_CONFIG_SHOW_RECORDS)) {
         handle_config_recieved(iter);
     }
 }
@@ -103,9 +93,13 @@ static void outbox_failed_callback(
         (int)reason
     );
 
-    // Only handle game-related requests here.
-    // Favorite and preference handlers remain independent.
-    handle_game_outbox_failed(iter);
+    if (!iter) return;
+
+    if (dict_find(iter, MESSAGE_KEY_ADD_FAVORITE_SPORT)) {
+        handle_favorite_outbox_failed(iter);
+    } else {
+        handle_game_outbox_failed(iter);
+    }
 }
 
 // =========================================================
