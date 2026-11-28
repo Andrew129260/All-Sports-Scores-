@@ -165,9 +165,7 @@ function sendGameList(requestID, games) {
 
     let maxGames = 50;
 
-    if (platform === "aplite") {
-        maxGames = 5;
-    } else if (
+    if (
         platform === "emery" ||
         platform === "gabbro"
     ) {

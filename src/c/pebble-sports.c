@@ -1,7 +1,7 @@
 #include "pebble.h"
-#include "sports-menu.h"
-#include "src/c/data/comms/comms.h"
-#include "data/comms/prefs/prefs-handler.h"
+#include "ui/screens/sports-menu.h"
+#include "data/comms.h"
+#include "data/prefs-handler.h"
 #include "image-cache.h"
 
 static void init() {

@@ -42,8 +42,20 @@ const storage = require('./storage');
 const utils = require('./utils');
 
 const MAX_GAMES_DEFAULT = 50;
-const MAX_GAMES_APLITE = 5;
 const MAX_GAMES_HIGH_MEMORY = 150;
+
+/*
+ * ESPN's no-date scoreboard can lag a calendar day during the overnight
+ * changeover. Two explicit daily requests fill in today's and tomorrow's
+ * fixtures for selected team sports. Avoid large date ranges, and do not
+ * expand Tennis or Cricket's high-volume discovery.
+ *
+ * Keep this list small: Favorites requests also use these endpoints.
+ */
+const DAILY_SCOREBOARD_LEAGUES = new Set([
+    "NFL", "NCAAF", "NHL", "NCAA Hockey",
+    "NBA", "NCAAM", "NCAAW"
+]);
 
 
 /*
@@ -67,6 +79,13 @@ function formatLocalDateYYYYMMDD(date) {
  * can add a fresh one later.
  */
 let gameScoreboardUrls = {};
+let gameScoreboardLeagues = {};
+
+function scoreboardCacheKey(sport, gameId) {
+    // ESPN numeric competition IDs are not guaranteed to be globally unique
+    // across unrelated sports.
+    return String(sport) + ':' + String(gameId);
+}
 
 
 /*
@@ -245,7 +264,18 @@ const LEAGUE_OFFSETS = {
     "UFC": 32000000,
 
     "Women's WC": 33000000,
-    "NCAAW": 34000000
+    "NCAAW": 34000000,
+    "URC": 35000000,
+
+    "PFL": 36000000,
+    "NWSL": 37000000,
+    "UEFA Europa": 38000000,
+    "EFL Champ": 39000000,
+    "Rugby Champ": 40000000,
+    "Super Rugby": 41000000,
+    "Ligue 1": 42000000,
+    "Women's UCL": 43000000,
+    "United Rugby Championship": 35000000
 };
 
 
@@ -506,8 +536,11 @@ function getSummaryUrl(sport, leagueName, gameId) {
         sport == models.sports.MMA ||
         sport == models.sports.CRICKET
     ) {
-        if (gameScoreboardUrls[gameId]) {
-            return gameScoreboardUrls[gameId];
+        const cachedUrl = gameScoreboardUrls[
+            scoreboardCacheKey(sport, gameId)
+        ];
+        if (cachedUrl) {
+            return cachedUrl;
         }
     }
 
@@ -645,8 +678,6 @@ function formatBreakdownLineScore(sport, line) {
 
     return "";
 }
-
-
 function getGameBreakdown(
     sport,
     leagueName,
@@ -1143,6 +1174,26 @@ function getEndpointsForSport(sport) {
                 {
                     url: base + '/soccer/fifa.wwc',
                     league: "Women's WC"
+                },
+                {
+                    url: base + '/soccer/usa.nwsl',
+                    league: "NWSL"
+                },
+                {
+                    url: base + '/soccer/uefa.europa',
+                    league: "UEFA Europa"
+                },
+                {
+                    url: base + '/soccer/eng.2',
+                    league: "EFL Champ"
+                },
+                {
+                    url: base + '/soccer/fra.1',
+                    league: "Ligue 1"
+                },
+                {
+                    url: base + '/soccer/uefa.wchampions',
+                    league: "Women's UCL"
                 }
             ];
 
@@ -1163,6 +1214,19 @@ function getEndpointsForSport(sport) {
                 {
                     url: base + '/rugby/164205',
                     league: "Rugby WC"
+                },
+                {
+                    // ESPN identifies the United Rugby Championship as 270557.
+                    url: base + '/rugby/270557',
+                    league: "URC"
+                },
+                {
+                    url: base + '/rugby/244293',
+                    league: "Rugby Champ"
+                },
+                {
+                    url: base + '/rugby/242041',
+                    league: "Super Rugby"
                 }
             ];
 
@@ -1272,6 +1336,10 @@ function getEndpointsForSport(sport) {
                 {
                     url: base + '/mma/ufc',
                     league: "UFC"
+                },
+                {
+                    url: base + '/mma/pfl',
+                    league: "PFL"
                 }
             ];
 
@@ -1279,9 +1347,6 @@ function getEndpointsForSport(sport) {
             return [];
     }
 }
-
-
-// =========================================================
 // FETCH SPORTS GAMES
 // =========================================================
 
@@ -1309,6 +1374,8 @@ function getGamesForSport(
     let completedRequests = 0;
     let hasCriticalError = false;
     let hasLoaded = false;
+    let validScoreboardResponses = 0;
+    let queueDeadlineTimer = null;
 
     if (endpoints.length === 0) {
         onError();
@@ -1401,6 +1468,25 @@ function getGamesForSport(
                     league: endpoint.league,
                     params: baseParams
                 });
+
+                // Retain ESPN's default feed for recent finals, then add
+                // only two single-day lookups for current/future fixtures.
+                // Invalid date queries do not discard a valid default feed.
+                if (DAILY_SCOREBOARD_LEAGUES.has(endpoint.league)) {
+                    for (let dayOffset = 0; dayOffset <= 1; dayOffset++) {
+                        const day = new Date();
+                        day.setDate(day.getDate() + dayOffset);
+                        const params = baseParams +
+                            (baseParams ? "&" : "") +
+                            "dates=" + formatLocalDateYYYYMMDD(day);
+
+                        fetchTasks.push({
+                            url: baseUrl,
+                            league: endpoint.league,
+                            params: params
+                        });
+                    }
+                }
             }
         });
     });
@@ -1410,6 +1496,10 @@ function getGamesForSport(
             return;
         }
         hasLoaded = true;
+        if (queueDeadlineTimer) {
+            clearTimeout(queueDeadlineTimer);
+            queueDeadlineTimer = null;
+        }
         onLoad(games);
     }
 
@@ -1418,6 +1508,10 @@ function getGamesForSport(
             return;
         }
         hasLoaded = true;
+        if (queueDeadlineTimer) {
+            clearTimeout(queueDeadlineTimer);
+            queueDeadlineTimer = null;
+        }
         onError();
     }
 
@@ -1428,11 +1522,47 @@ function getGamesForSport(
     function executeFetchTasks() {
         let activeRequests = 0;
         let taskIndex = 0;
+        const inFlight = new Set();
 
         const MAX_CONCURRENT = 4;
 
+        /*
+         * Header discovery may spend 21 seconds on a retry. After discovery,
+         * bound the scoreboard queue so expanded Favorites/global loads do
+         * not exceed the watch's 60-second startup window. Cricket Past has
+         * its own longer watch allowance. Explicit single-league folders are
+         * not subject to the broad-load deadline.
+         */
+        const deadlineMs = sport == models.sports.CRICKET
+            ? (isPastReq ? 55000 : 28000)
+            : (leagueIndex == null ? 30000 : 0);
+
+        if (deadlineMs > 0 && fetchTasks.length > MAX_CONCURRENT) {
+
+            queueDeadlineTimer = setTimeout(function() {
+                if (hasLoaded) return;
+
+                console.log(
+                    "[ESPN PARTIAL DEADLINE] sport=" + sport +
+                    " completed=" + completedRequests +
+                    "/" + fetchTasks.length +
+                    " games=" + allGames.length
+                );
+
+                hasCriticalError = true;
+
+                inFlight.forEach(cancel => cancel());
+                inFlight.clear();
+
+                // Finalize the best available results; the remaining tasks
+                // have not run and must not run after the deadline.
+                completedRequests = fetchTasks.length;
+                checkCompletion();
+            }, deadlineMs);
+        }
+
         function runNext() {
-            if (taskIndex >= fetchTasks.length) {
+            if (hasLoaded || taskIndex >= fetchTasks.length) {
                 return;
             }
 
@@ -1459,13 +1589,23 @@ function getGamesForSport(
             req.open('GET', fullUrl);
 
             let isTimeout = false;
+            let watchdog = null;
 
-            let watchdog = setTimeout(function() {
+            const cancelInFlight = function() {
+                isTimeout = true;
+                clearTimeout(watchdog);
+                try { req.abort(); } catch (e) {}
+            };
+
+            inFlight.add(cancelInFlight);
+
+            watchdog = setTimeout(function() {
                 isTimeout = true;
                 hasCriticalError = true;
 
                 completedRequests++;
                 activeRequests--;
+                inFlight.delete(cancelInFlight);
 
                 try {
                     req.abort();
@@ -1476,7 +1616,7 @@ function getGamesForSport(
             }, 10000);
 
             req.onload = function() {
-                if (isTimeout) {
+                if (isTimeout || hasLoaded) {
                     return;
                 }
 
@@ -1485,6 +1625,8 @@ function getGamesForSport(
                 if (req.readyState != 4) {
                     return;
                 }
+
+                inFlight.delete(cancelInFlight);
 
                 console.log(
                     "[ESPN RESPONSE] " +
@@ -1497,7 +1639,7 @@ function getGamesForSport(
                     try {
                         let sportsData = JSON.parse(req.responseText);
 
-                        if (sportsData.events) {
+                        if (sportsData && Array.isArray(sportsData.events)) {
                             let allParsedEvents = [];
 
                             /*
@@ -1610,6 +1752,12 @@ function getGamesForSport(
                                 .filter(game => game !== null);
 
                             allGames = allGames.concat(games);
+                            validScoreboardResponses++;
+                        } else {
+                            // An HTTP 200 with an unexpected JSON shape is
+                            // not evidence that the league has no games.
+                            hasCriticalError = true;
+                            console.log("[ESPN INVALID SCOREBOARD] " + fullUrl);
                         }
 
                     } catch (e) {
@@ -1637,11 +1785,12 @@ function getGamesForSport(
             };
 
             req.onerror = function() {
-                if (isTimeout) {
+                if (isTimeout || hasLoaded) {
                     return;
                 }
 
                 clearTimeout(watchdog);
+                inFlight.delete(cancelInFlight);
 
                 hasCriticalError = true;
                 completedRequests++;
@@ -1704,24 +1853,29 @@ function getGamesForSport(
             });
 
             /*
-             * LIVE games float to the top in Current folders.
-             *
-             * Past folders are ultimately filtered to completed games only,
-             * but this weight remains harmless before filtering.
-             *
-             * Current:
-             *     chronological ascending.
-             *
-             * Past:
-             *     chronological descending so the watch cap preserves the
-             *     newest completed games.
+             * Current: LIVE first, upcoming chronologically, then recent
+             * Finals (newest first). Postponed, canceled, and stale
+             * scheduled events follow. Past: latest completed games first.
+             * Sorting here also protects upcoming games from the watch cap.
              */
+            const orderingNowMs = Date.now();
             uniqueGames.sort((a, b) => {
                 const getWeight = game => {
+                    if (isPastReq) return 0;
+
                     const details = String(game.details || "")
                         .trim()
                         .toUpperCase();
-                    return details === "LIVE" ? 0 : 1;
+                    if (details === "LIVE") return 0;
+
+                    if (game.time === "Final") return 2;
+                    if (details === "POSTPONED" ||
+                        details === "CANCELED" ||
+                        details === "CANCELLED") return 3;
+
+                    const start = game.startTime && game.startTime.getTime();
+                    return Number.isFinite(start) && start >= orderingNowMs
+                        ? 1 : 3;
                 };
 
                 const weightA = getWeight(a);
@@ -1736,6 +1890,10 @@ function getGamesForSport(
                     const timeB = b.startTime.getTime();
 
                     if (!isNaN(timeA) && !isNaN(timeB)) {
+                        if (!isPastReq && weightA === 2) {
+                            return timeB - timeA;
+                        }
+
                         return isPastReq
                             ? (timeB - timeA)
                             : (timeA - timeB);
@@ -1754,11 +1912,11 @@ function getGamesForSport(
                  * ---------------------------
                  *
                  * ESPN Tennis scoreboards sometimes return current or
-                 * live competitions even when an older `dates=` value
-                 * was requested.
+                 * live competitions even when an older `dates=` value was
+                 * requested.
                  *
-                 * Therefore a Past folder must reject a live game
-                 * before any LIVE override is considered.
+                 * Therefore a Past folder must reject a live game before
+                 * any LIVE override is considered.
                  *
                  * Current folders still retain genuinely live games
                  * regardless of their original start timestamp. This
@@ -1804,7 +1962,9 @@ function getGamesForSport(
                  * roughly the newest 48 hours to Current.
                  */
                 if (isPastReq) {
-                    if (isLive) {
+                    // A past date alone does not mean the match finished.
+                    // Reject old scheduled/postponed/canceled competitions.
+                    if (isLive || game.time !== "Final") {
                         return false;
                     }
 
@@ -1840,12 +2000,13 @@ function getGamesForSport(
                  *     (older matches have dedicated Past folders)
                  *
                  * Cricket:
-                 *     2 days for completed games.
-                 *     Older active Tests survive through LIVE override.
+                 *     2 days generally, but allow seven days for Finals.
+                 *     A five-day Test can finish today despite a much older
+                 *     start timestamp. LIVE games always survive.
                  *
                  * MMA:
                  *     2 days so yesterday's fight card stays visible
-                 *     without filling Aplite's 5-game cap all week.
+                 *     without keeping older cards on screen all week.
                  *
                  * Rugby / AFL:
                  *     7 days
@@ -1856,7 +2017,7 @@ function getGamesForSport(
                 if (game.sport == models.sports.TENNIS) {
                     lookbackDays = 2;
                 } else if (game.sport == models.sports.CRICKET) {
-                    lookbackDays = 2;
+                    lookbackDays = game.time === "Final" ? 7 : 2;
                 } else if (game.sport == models.sports.MMA) {
                     lookbackDays = 2;
                 } else if (
@@ -1881,6 +2042,26 @@ function getGamesForSport(
 
                 return gameTime >= lowerBound && gameTime <= upperBound;
             });
+
+            // A 200 response can contain only historical/out-of-window games.
+            // Log examples so we can distinguish an ESPN coverage gap from a
+            // failed HTTP request when a league (notably FIBA) shows No Games.
+            if (filteredGames.length === 0 && uniqueGames.length > 0) {
+                const samples = uniqueGames.slice(0, 3).map(game => {
+                    const date = game.startTime &&
+                        !isNaN(game.startTime.getTime())
+                            ? game.startTime.toISOString()
+                            : "unknown-date";
+                    return (game.league || "unknown-league") +
+                        ":" + date + "/" + (game.details || "");
+                }).join(", ");
+
+                console.log(
+                    "[ESPN FILTERED EMPTY] sport=" + sport +
+                    " parsed=" + uniqueGames.length +
+                    " sample=" + samples
+                );
+            }
 
             /*
              * FAVORITES BEFORE CAP
@@ -1912,10 +2093,8 @@ function getGamesForSport(
                     const platform = String(
                         watchInfo.platform || ""
                     ).toLowerCase();
-
-                    if (platform === "aplite") {
-                        maxGames = MAX_GAMES_APLITE;
-                    } else if (
+                  
+                    if (
                         platform === "emery" ||
                         platform === "gabbro"
                     ) {
@@ -1939,11 +2118,13 @@ function getGamesForSport(
 
             finishSuccess(filteredGames);
 
-        } else if (hasCriticalError) {
+        } else if (hasCriticalError && validScoreboardResponses === 0) {
             finishError();
         } else {
             /*
-             * No games is a successful empty response.
+             * A successfully parsed empty scoreboard means No Games, even if
+             * another fallback endpoint timed out or returned HTTP 500.
+             * Only a wholly unsuccessful load becomes Network Error.
              */
             finishSuccess([]);
         }
@@ -2348,6 +2529,116 @@ function getGamesForSport(
 // =========================================================
 
 function getGame(id, sport, onLoad, onError) {
+    /*
+     * The score screen normally refreshes a game we just loaded. Reuse its
+     * exact scoreboard (including a Past folder's dates= parameter) instead
+     * of re-fetching every league and retrying personalized discovery.
+     * This also avoids applying the Current date window to a Past matchup.
+     */
+    const gameKey = String(id);
+    const cacheKey = scoreboardCacheKey(sport, id);
+    const cachedUrl = gameScoreboardUrls[cacheKey];
+
+    if (cachedUrl) {
+        const freshUrl = stripCacheBuster(cachedUrl) +
+            (cachedUrl.indexOf('?') !== -1 ? '&' : '?') +
+            't=' + Date.now();
+
+        console.log('[ESPN DIRECT REFRESH] ' + freshUrl);
+
+        const req = new XMLHttpRequest();
+        let finished = false;
+        let watchdog = null;
+
+        function finishWithError() {
+            if (finished) return;
+            finished = true;
+            clearTimeout(watchdog);
+            onError();
+        }
+
+        req.open('GET', freshUrl);
+
+        watchdog = setTimeout(function() {
+            if (finished) return;
+            finished = true;
+            try { req.abort(); } catch (e) {}
+            console.log('[ESPN DIRECT REFRESH TIMEOUT] ' + gameKey);
+            onError();
+        }, 8000);
+
+        req.onload = function() {
+            if (finished || req.readyState != 4) return;
+
+            if (req.status !== 200) {
+                finishWithError();
+                return;
+            }
+
+            try {
+                const data = JSON.parse(req.responseText);
+
+                if (!data || !Array.isArray(data.events)) {
+                    finishWithError();
+                    return;
+                }
+
+                for (let event of data.events) {
+                    let competitions = event.competitions || [];
+
+                    if (competitions.length === 0 && event.groupings) {
+                        competitions = [];
+                        event.groupings.forEach(grouping => {
+                            if (grouping.competitions) {
+                                competitions.push(...grouping.competitions);
+                            }
+                        });
+                    }
+
+                    for (let comp of competitions) {
+                        const compId = comp.id || event.id;
+
+                        if (String(compId) !== gameKey &&
+                            !(competitions.length === 1 &&
+                              String(event.id) === gameKey)) {
+                            continue;
+                        }
+
+                        const game = parseEvent(
+                            sport,
+                            gameScoreboardLeagues[cacheKey] || 'International',
+                            {
+                                id: compId,
+                                eventId: event.id,
+                                name: event.name,
+                                competitions: [comp]
+                            },
+                            freshUrl
+                        );
+
+                        if (game) {
+                            finished = true;
+                            clearTimeout(watchdog);
+                            onLoad(game);
+                            return;
+                        }
+                    }
+                }
+
+                console.log('[ESPN DIRECT REFRESH MATCH MISSING] ' + gameKey);
+                finishWithError();
+            } catch (e) {
+                console.log('[ESPN DIRECT REFRESH PARSE ERROR] ' + e);
+                finishWithError();
+            }
+        };
+
+        req.onerror = finishWithError;
+        req.send();
+        return;
+    }
+
+    // Saved or non-numeric IDs may not have an in-session URL cache.
     getGamesForSport(
         sport,
         null,
@@ -2525,7 +2816,27 @@ function parseEvent(sport, league, event, sourceUrl) {
      * removing the stale cache-buster.
      */
     if (sourceUrl) {
-        gameScoreboardUrls[id] = stripCacheBuster(sourceUrl);
+        const cacheKey = scoreboardCacheKey(sport, id);
+        const cleanSourceUrl = stripCacheBuster(sourceUrl);
+        const expectedDate = !isNaN(date.getTime())
+            ? formatLocalDateYYYYMMDD(date)
+            : null;
+        const dateParam = cleanSourceUrl.match(/[?&]dates=(\d{8})(?:&|$)/);
+        const matchedDate = !dateParam || dateParam[1] === expectedDate;
+
+        const priorUrl = gameScoreboardUrls[cacheKey];
+        const priorDateParam = priorUrl &&
+            priorUrl.match(/[?&]dates=(\d{8})(?:&|$)/);
+        const priorMatchedDate = priorUrl &&
+            (!priorDateParam || priorDateParam[1] === expectedDate);
+
+        // Past Tennis scoreboards can return the same match for multiple
+        // dates=. Prefer the URL matching the competition's actual start day
+        // so a later duplicate does not break single-game refresh.
+        if (!priorUrl || (matchedDate && !priorMatchedDate)) {
+            gameScoreboardUrls[cacheKey] = cleanSourceUrl;
+            gameScoreboardLeagues[cacheKey] = league;
+        }
     }
 
     const competitor1 =
