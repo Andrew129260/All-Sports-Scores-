@@ -5,7 +5,7 @@
         "pebble-app",
         "sports"
     ],
-    "name": "pebble-sports",
+    "name": "all-sports-scores",
     "pebble": {
         "displayName": "All Sports Scores",
         "enableMultiJS": true,
@@ -289,5 +289,5 @@
             "watchface": false
         }
     },
-    "version": "10.0.5"
+    "version": "10.2.0"
 }
