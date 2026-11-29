@@ -18,6 +18,36 @@ static char s_title_buffer[32];
 static HeaderData s_header_data;
 static GBitmap *s_sport_icon = NULL;
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+// Breakdown text is set once when the window opens. Fit it once here, never
+// inside a drawing callback, so large text does not slow menu navigation.
+static GFont font_for_breakdown(const char *text, GRect bounds) {
+    const char *font_keys[] = {
+        FONT_KEY_GOTHIC_28_BOLD,
+        FONT_KEY_GOTHIC_24_BOLD,
+        FONT_KEY_GOTHIC_18_BOLD,
+        FONT_KEY_GOTHIC_14_BOLD
+    };
+
+    // TextLayer's visible glyphs can extend below the measured text box.
+    // Reserve breathing room so the final team-record line never sits on
+    // the bottom edge. Round screens need slightly more room for the mask.
+    const int16_t bottom_safety = PBL_IF_ROUND_ELSE(20, 16);
+
+    for (int i = 0; i < 3; ++i) {
+        GFont font = fonts_get_system_font(font_keys[i]);
+        GSize content = graphics_text_layout_get_content_size(
+            text, font, GRect(0, 0, bounds.size.w, 1024),
+            GTextOverflowModeWordWrap, GTextAlignmentCenter);
+        if (content.h + bottom_safety <= bounds.size.h) {
+            return font;
+        }
+    }
+
+    return fonts_get_system_font(font_keys[3]);
+}
+#endif
+
 // =========================================================
 // SPORT ICONS
 // =========================================================
@@ -58,10 +88,6 @@ static uint32_t get_sport_icon(Sport sport) {
             return RESOURCE_ID_STAR_16;
     }
 }
-
-// =========================================================
-// SPORT TITLES
-// =========================================================
 
 // =========================================================
 // SPORT TITLES
@@ -144,10 +170,24 @@ static void window_load(Window *window) {
     }
 
     GRect text_bounds = GRect(
+#if defined(PBL_PLATFORM_EMERY)
+        8,
+        header_height + 4,
+        bounds.size.w - 16,
+        bounds.size.h - header_height - 8
+#elif defined(PBL_PLATFORM_GABBRO)
+        // At the top of the round display the visible chord is narrower
+        // than 260 px. Keep long breakdown lines inside the circle.
+        28,
+        header_height + 8,
+        bounds.size.w - 56,
+        bounds.size.h - header_height - 16
+#else
         12,
         header_height + 12,
         bounds.size.w - 24,
         bounds.size.h - header_height - 24
+#endif
     );
 
     s_text_layer = text_layer_create(text_bounds);
@@ -162,9 +202,13 @@ static void window_load(Window *window) {
 
     text_layer_set_font(
         s_text_layer,
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+        font_for_breakdown(s_breakdown_buffer, text_bounds)
+#else
         fonts_get_system_font(
             FONT_KEY_GOTHIC_18_BOLD
         )
+#endif
     );
 
     text_layer_set_text_alignment(

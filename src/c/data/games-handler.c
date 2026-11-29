@@ -350,7 +350,8 @@ void handle_request_games(
     Sport sport,
     int league_index,
     GameListSuccessCallback on_success,
-    GameListErrorCallback on_error
+    GameListErrorCallback on_error,
+    bool force_refresh
 ) {
     handle_clear_games();
 
@@ -375,9 +376,13 @@ void handle_request_games(
     Tuplet league_tuple =
         TupletInteger(MESSAGE_KEY_LEAGUE_INDEX, league_index);
 
+    Tuplet force_tuple =
+        TupletInteger(MESSAGE_KEY_FORCE_REFRESH, force_refresh ? 1 : 0);
+
     if (dict_write_tuplet(out_iter, &sport_tuple) != DICT_OK ||
         dict_write_tuplet(out_iter, &request_tuple) != DICT_OK ||
-        dict_write_tuplet(out_iter, &league_tuple) != DICT_OK) {
+        dict_write_tuplet(out_iter, &league_tuple) != DICT_OK ||
+        dict_write_tuplet(out_iter, &force_tuple) != DICT_OK) {
 
         if (on_error) on_error(ConnectionError);
         return;

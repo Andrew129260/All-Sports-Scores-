@@ -52,9 +52,9 @@ function gameEvent(id, ageDays, status) {
     };
 }
 
-function getGames(sport, leagueIndex) {
+function getGames(sport, leagueIndex, forceRefresh = true) {
     return new Promise((resolve, reject) => {
-        api.getGames(sport, leagueIndex, resolve, reject);
+        api.getGames(sport, leagueIndex, resolve, reject, forceRefresh);
     });
 }
 
@@ -108,8 +108,144 @@ function getGame(id, sport) {
 
     const empty = await getGames(models.sports.NFL, null);
     assert.deepStrictEqual(empty, []);
-    assert.strictEqual(requests.length, 4);
+    // NFL and college football each retain a default feed and add two
+    // calendar-day requests; UFL/CFL remain single-request feeds.
+    assert.strictEqual(requests.length, 8);
     console.log('Mixed ESPN error and valid empty scoreboard: passed');
+
+    // ESPN's default NBA scoreboard can lag behind today's actual slate.
+    // Specific calendar dates must recover those games, preserve last night's
+    // result, and order Live -> Upcoming -> Final regardless of response order.
+    const todayDate = new Date();
+    const tomorrowDate = new Date();
+    tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+    const localKey = d => String(d.getFullYear()) +
+        String(d.getMonth() + 1).padStart(2, '0') +
+        String(d.getDate()).padStart(2, '0');
+    const live = gameEvent('9911', 0.02, 'STATUS_IN_PROGRESS');
+    live.competitions[0].status.type.shortDetail = '3rd Quarter';
+    const upcoming = gameEvent('9912', -0.5, 'STATUS_SCHEDULED');
+    const previousFinal = gameEvent('9913', 0.3, 'STATUS_FINAL');
+    requests = [];
+    replies = url => {
+        if (url.includes('dates=' + localKey(todayDate))) {
+            return {status: 200, events: [upcoming, live]};
+        }
+        if (url.includes('dates=' + localKey(tomorrowDate))) {
+            return {status: 200, events: [upcoming]};
+        }
+        return {status: 200, events: [previousFinal]};
+    };
+    const nba = await getGames(models.sports.NBA, 0);
+    assert.deepStrictEqual(nba.map(g => g.id), ['9911', '9912', '9913']);
+    assert.strictEqual(nba[0].details, 'LIVE');
+    assert.strictEqual(requests.length, 3);
+    assert(requests.some(url => url.includes('dates=' + localKey(todayDate))));
+    assert(requests.some(url => url.includes('dates=' + localKey(tomorrowDate))));
+    console.log('NBA live/upcoming/final priority and explicit dates: passed');
+
+    // Dated scoreboards may be fresher than the default feed. A scheduled
+    // duplicate must not overwrite a live one merely because it arrived first;
+    // likewise a completed game must supersede an in-progress snapshot.
+    const scheduledDuplicate = gameEvent('9914', 0.02, 'STATUS_SCHEDULED');
+    const liveDuplicate = gameEvent('9914', 0.02, 'STATUS_IN_PROGRESS');
+    liveDuplicate.competitions[0].status.type.shortDetail = '4th Quarter';
+    replies = url => ({ status: 200, events: [
+        url.includes('dates=' + localKey(todayDate))
+            ? liveDuplicate : scheduledDuplicate
+    ] });
+    const freshLive = await getGames(models.sports.NBA, 0);
+    assert.strictEqual(freshLive.length, 1);
+    assert.strictEqual(freshLive[0].details, 'LIVE');
+    assert.strictEqual(freshLive[0].time, '4th Quarter');
+
+    const finalDuplicate = gameEvent('9914', 0.02, 'STATUS_FINAL');
+    replies = url => ({ status: 200, events: [
+        url.includes('dates=' + localKey(todayDate))
+            ? finalDuplicate : liveDuplicate
+    ] });
+    const freshFinal = await getGames(models.sports.NBA, 0);
+    assert.strictEqual(freshFinal.length, 1);
+    assert.strictEqual(freshFinal[0].time, 'Final');
+    console.log('Fresher duplicate live/final status wins: passed');
+
+    // Ordinary folder reopening can reuse a recent phone-side result;
+    // an explicit watch Retry/Refresh must always request ESPN again.
+    requests = [];
+    replies = () => ({ status: 200, events: [
+        gameEvent('9951', 0.01, 'STATUS_IN_PROGRESS')
+    ] });
+    const firstLoad = await getGames(models.sports.NBA, 0, true);
+    assert.strictEqual(firstLoad[0].id, '9951');
+    assert.strictEqual(requests.length, 3);
+
+    requests = [];
+    replies = () => ({ status: 200, events: [
+        gameEvent('9952', 0.01, 'STATUS_FINAL')
+    ] });
+    const cachedLoad = await getGames(models.sports.NBA, 0, false);
+    assert.strictEqual(cachedLoad[0].id, '9951');
+    assert.strictEqual(requests.length, 0);
+
+    const forcedLoad = await getGames(models.sports.NBA, 0, true);
+    assert.strictEqual(forcedLoad[0].id, '9952');
+    assert.strictEqual(requests.length, 3);
+
+    // A direct single-game refresh invalidates the containing sport's list
+    // cache, so reopening that list does not restore the old score.
+    requests = [];
+    assert.strictEqual((await getGame('9952', models.sports.NBA)).id, '9952');
+    assert.strictEqual(requests.length, 1);
+    requests = [];
+    replies = () => ({ status: 200, events: [
+        gameEvent('9953', 0.01, 'STATUS_FINAL')
+    ] });
+    const afterGameRefresh = await getGames(models.sports.NBA, 0, false);
+    assert.strictEqual(afterGameRefresh[0].id, '9953');
+    assert.strictEqual(requests.length, 3);
+    console.log('Bounded phone cache and forced refresh: passed');
+
+    // A date endpoint returning 400 must not discard a usable default feed.
+    replies = url => url.includes('dates=')
+        ? { status: 400, events: [] }
+        : { status: 200, events: [previousFinal] };
+    assert.deepStrictEqual(
+        (await getGames(models.sports.NHL, 0)).map(g => g.id),
+        ['9913']
+    );
+    console.log('Invalid date requests retain default scoreboard: passed');
+
+    // Tennis retains its seven-day forward limit, unlike the other sports.
+    requests = [];
+    replies = () => ({ status: 200, events: [
+        gameEvent('9921', -6, 'STATUS_SCHEDULED'),
+        gameEvent('9922', -8, 'STATUS_SCHEDULED'),
+        gameEvent('9923', 0.5, 'STATUS_FINAL')
+    ]});
+    const tennis = await getGames(models.sports.TENNIS, 0);
+    assert.deepStrictEqual(tennis.map(g => g.id), ['9921', '9923']);
+    assert.strictEqual(requests.length, 1);
+    console.log('Tennis seven-day future cap remains intact: passed');
+
+    // Every sport shares the same Current ordering contract; no sport may
+    // place yesterday's Final ahead of a genuinely upcoming matchup.
+    const sportsToCheck = Object.entries(models.sports)
+        .filter(([name]) => name !== 'FAVORITES');
+    for (const [name, sport] of sportsToCheck) {
+        const liveMatch = gameEvent('9931', 0.02, 'STATUS_IN_PROGRESS');
+        liveMatch.competitions[0].status.type.shortDetail = 'Live';
+        const soon = gameEvent('9932', -0.5, 'STATUS_SCHEDULED');
+        const finished = gameEvent('9933', 0.3, 'STATUS_FINAL');
+        replies = () => ({ status: 200, events: [finished, soon, liveMatch] });
+        const selectedLeague = sport === models.sports.CRICKET ? 2 : 0;
+        const ordered = await getGames(sport, selectedLeague);
+        assert.deepStrictEqual(
+            ordered.map(game => game.id),
+            ['9931', '9932', '9933'],
+            'Live/upcoming/final ordering changed for ' + name
+        );
+    }
+    console.log('All ten sports preserve live/upcoming/final ordering: passed');
 
     // HTTP 200 with an unexpected structure should not silently look like
     // a genuine No Games response.

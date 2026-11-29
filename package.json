@@ -44,7 +44,8 @@
             "SEND_GAME_LEAGUE",
             "LEAGUE_INDEX",
             "REQUEST_BREAKDOWN",
-            "LOAD_BREAKDOWN"
+            "LOAD_BREAKDOWN",
+            "FORCE_REFRESH"
         ],
         "projectType": "native",
         "resources": {

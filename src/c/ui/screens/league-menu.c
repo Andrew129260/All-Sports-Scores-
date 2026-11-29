@@ -14,6 +14,26 @@ static int s_num_leagues = 0;
 static HeaderData s_header_data;
 static MenuIndex s_saved_scroll_pos = {0, 0};
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+#define TOUCH_SELECTION_DELAY_MS 80
+static AppTimer *s_navigation_timer;
+static int s_pending_league;
+
+static void cancel_pending_navigation(void) {
+    if (s_navigation_timer) {
+        app_timer_cancel(s_navigation_timer);
+        s_navigation_timer = NULL;
+    }
+}
+
+static void open_selected_league(void *context) {
+    s_navigation_timer = NULL;
+    if (s_window && window_stack_get_top_window() == s_window) {
+        show_games_menu(s_current_sport, s_pending_league);
+    }
+}
+#endif
+
 static void load_league_folders(void) {
     switch (s_current_sport) {
         case SportNFL:
@@ -130,7 +150,9 @@ static void menu_draw_header_callback(GContext* ctx, const Layer *cell_layer, ui
     text_bounds.origin.x += 10;
     text_bounds.origin.y += 6; // Push text down slightly from the bezel edge
     
-    graphics_draw_text(ctx, sport_get_name(s_current_sport), fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD), text_bounds, GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    graphics_draw_text(ctx, sport_get_name(s_current_sport),
+        fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
+        text_bounds, GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
     #endif
 }
 
@@ -141,7 +163,17 @@ static void menu_draw_row_callback(GContext* ctx, const Layer *cell_layer, MenuI
 
 static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, void *data) {
     if (cell_index->row >= s_num_leagues) return;
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    menu_layer_set_selected_index(menu_layer, *cell_index, MenuRowAlignCenter, false);
+    layer_mark_dirty(menu_layer_get_layer(menu_layer));
+    s_pending_league = cell_index->row;
+    cancel_pending_navigation();
+    s_navigation_timer = app_timer_register(
+        TOUCH_SELECTION_DELAY_MS, open_selected_league, NULL);
+    if (!s_navigation_timer) open_selected_league(NULL);
+#else
     show_games_menu(s_current_sport, cell_index->row);
+#endif
 }
 
 static void build_menu_layer(Window *window) {
@@ -226,6 +258,9 @@ static void initialise_ui(Window *window) {
 }
 
 static void destroy_ui(Window *window) {
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    cancel_pending_navigation();
+#endif
     destroy_menu_layer();
     if (s_status_bar) { status_bar_layer_destroy(s_status_bar); s_status_bar = NULL; }
     #if !defined(PBL_ROUND)

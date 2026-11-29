@@ -32,6 +32,10 @@ static TextLayer *s_details = NULL;
 static TextLayer *s_broadcast = NULL;
 static TextLayer *s_footer_label = NULL;
 static TextLayer *s_footer_line = NULL;
+static TextLayer *s_update_age = NULL;
+static TextLayer *s_details_bottom = NULL;
+static TextLayer *s_broadcast_bottom = NULL;
+static Layer *s_footer_separators = NULL;
 
 static HeaderData s_header_data;
 
@@ -40,6 +44,25 @@ Game *g_game = NULL;
 static bool s_ui_built = false;
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+
+// Gabbro uses a single centered footer block, which is measured separately.
+#if defined(PBL_ROUND)
+static GFont fitted_footer_font(const char *text, int16_t width,
+                                int16_t height, bool wrap) {
+    const char *keys[] = {FONT_KEY_GOTHIC_18_BOLD,
+                          FONT_KEY_GOTHIC_14_BOLD};
+    if (!text || !text[0]) return fonts_get_system_font(keys[0]);
+
+    for (int i = 0; i < 2; ++i) {
+        GFont font = fonts_get_system_font(keys[i]);
+        GSize size = graphics_text_layout_get_content_size(text, font,
+            GRect(0, 0, wrap ? width : 2048, 240),
+            GTextOverflowModeWordWrap, GTextAlignmentLeft);
+        if (size.h <= height && (wrap || size.w <= width)) return font;
+    }
+    return fonts_get_system_font(keys[1]);
+}
+#endif
 
 static AppTimer *s_result_push_timer = NULL;
 static int s_pending_fav_game_id = 0;
@@ -54,7 +77,7 @@ static bool s_touch_subscribed = false;
 static bool s_touch_active = false;
 
 #if defined(PBL_ROUND)
-static char s_round_footer_buffer[64];
+static char s_round_footer_buffer[128];
 
 static void append_round_footer(
     const char *text,
@@ -78,7 +101,172 @@ static void append_round_footer(
 }
 #else
 static char s_date_buffer[32];
-static char s_broad_buffer[32];
+static char s_broad_buffer[96];
+static int16_t s_emery_left_sep_x = 0;
+static int16_t s_emery_right_sep_x = 0;
+
+static void draw_emery_footer_separators(Layer *layer, GContext *ctx) {
+    GRect bounds = layer_get_bounds(layer);
+    graphics_context_set_fill_color(ctx, GColorBlack);
+    // The rules separate all three footer columns, nearly to the bottom.
+    graphics_fill_rect(ctx,
+        GRect(s_emery_left_sep_x, 0, 1, bounds.size.h),
+        0, GCornerNone);
+    graphics_fill_rect(ctx,
+        GRect(s_emery_right_sep_x, 0, 1, bounds.size.h),
+        0, GCornerNone);
+}
+
+// Format the short ESPN date on two intentional lines. Only expand a day
+// name when the complete name fits the left column at the smallest font;
+// long names fall back to the three-letter abbreviation instead of clipping.
+static void format_emery_date(const char *details, int16_t width) {
+    static const char *short_days[] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+    };
+    static const char *long_days[] = {
+        "Sunday", "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday"
+    };
+
+    const char *src = details ? details : "";
+    size_t length = strlen(src);
+
+    if (length >= 7 && length <= 9 && src[3] == ' ' &&
+        strchr(src + 4, '/') != NULL) {
+        for (int i = 0; i < 7; ++i) {
+            if (strncmp(src, short_days[i], 3) != 0) continue;
+
+            GFont small = fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
+            GSize long_size = graphics_text_layout_get_content_size(
+                long_days[i], small, GRect(0, 0, 2048, 50),
+                GTextOverflowModeWordWrap, GTextAlignmentLeft);
+
+            // A little horizontal safety prevents wide days from touching
+            // the neighboring time column. The 14-point regular font is
+            // available as a narrower fallback for full weekday names.
+            GFont narrow = fonts_get_system_font(FONT_KEY_GOTHIC_14);
+            GSize narrow_size = graphics_text_layout_get_content_size(
+                long_days[i], narrow, GRect(0, 0, 2048, 50),
+                GTextOverflowModeWordWrap, GTextAlignmentLeft);
+
+            bool show_full_day =
+                long_size.w + 2 <= width ||
+                narrow_size.w + 2 <= width;
+
+            snprintf(s_date_buffer, sizeof(s_date_buffer), "%s\n%s",
+                show_full_day ? long_days[i] : short_days[i],
+                src + 4);
+            return;
+        }
+    }
+
+    snprintf(s_date_buffer, sizeof(s_date_buffer), "%s", src);
+}
+
+// Each Emery footer row is measured independently. A single text string
+// always occupies one reserved column and one row; no wrapping is permitted
+// inside a row, so the side labels cannot collide with GAME INFO or the time.
+static GFont fitted_emery_row_font(const char *text,
+                                  int16_t width, int16_t height) {
+    const char *keys[] = {
+        FONT_KEY_GOTHIC_28_BOLD,
+        FONT_KEY_GOTHIC_24_BOLD,
+        FONT_KEY_GOTHIC_18_BOLD,
+        FONT_KEY_GOTHIC_14_BOLD
+    };
+
+    if (!text || !text[0]) return fonts_get_system_font(keys[0]);
+
+    // "Unlisted" is fallback metadata, not a station name.
+    if (strcmp(text, "Unlisted") == 0) {
+        return fonts_get_system_font(FONT_KEY_GOTHIC_14);
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        GFont font = fonts_get_system_font(keys[i]);
+        GSize size = graphics_text_layout_get_content_size(
+            text, font, GRect(0, 0, 2048, 240),
+            GTextOverflowModeWordWrap, GTextAlignmentCenter);
+        if (size.w + 2 <= width && size.h + 1 <= height) return font;
+    }
+
+    return fonts_get_system_font(FONT_KEY_GOTHIC_14);
+}
+
+// Use a consistent top-row size so LIVE, weekdays, broadcaster names and
+// GAME INFO share the same text height when they fit. Only long names
+// step down to Gothic 14 instead of growing larger than the caption.
+static GFont fitted_emery_top_font(const char *text,
+                                   int16_t width, int16_t height) {
+    const char *keys[] = {
+        FONT_KEY_GOTHIC_18_BOLD,
+        FONT_KEY_GOTHIC_14_BOLD,
+        FONT_KEY_GOTHIC_14
+    };
+
+    if (!text || !text[0]) return fonts_get_system_font(keys[0]);
+
+    if (strcmp(text, "Unlisted") == 0) {
+        return fonts_get_system_font(FONT_KEY_GOTHIC_14);
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        GFont font = fonts_get_system_font(keys[i]);
+        GSize size = graphics_text_layout_get_content_size(
+            text, font, GRect(0, 0, 2048, 240),
+            GTextOverflowModeWordWrap, GTextAlignmentCenter);
+        if (size.w + 2 <= width && size.h + 1 <= height) return font;
+    }
+
+    return fonts_get_system_font(FONT_KEY_GOTHIC_14);
+}
+
+// Center top-row labels vertically and bottom-align the second row.
+// Each measured text layer stays inside its own non-overlapping cell.
+static TextLayer *create_emery_row_text(Layer *parent, GRect row,
+                                       const char *text, GFont font,
+                                       GColor color, bool center_vertically) {
+    if (!parent || !text || !text[0]) return NULL;
+
+    GSize size = graphics_text_layout_get_content_size(
+        text, font, GRect(0, 0, row.size.w, 240),
+        GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter);
+
+    int16_t layer_h = size.h + 2;
+    if (layer_h < 18) layer_h = 18;
+    if (layer_h > row.size.h) layer_h = row.size.h;
+
+    TextLayer *field = text_layer_create(GRect(
+        row.origin.x,
+        row.origin.y + (center_vertically
+            ? (row.size.h - layer_h) / 2
+            : row.size.h - layer_h),
+        row.size.w,
+        layer_h
+    ));
+    if (!field) return NULL;
+
+    text_layer_set_font(field, font);
+    text_layer_set_text_alignment(field, GTextAlignmentCenter);
+    text_layer_set_overflow_mode(field, GTextOverflowModeTrailingEllipsis);
+    text_layer_set_background_color(field, GColorClear);
+    text_layer_set_text_color(field, color);
+    text_layer_set_text(field, text);
+    layer_add_child(parent, text_layer_get_layer(field));
+    return field;
+}
+
+// Use two deliberate lines for multiword broadcasters instead of relying
+// on the graphics library to decide where to wrap them.
+static void format_emery_broadcaster(const char *broadcast) {
+    snprintf(s_broad_buffer, sizeof(s_broad_buffer), "%s",
+        broadcast ? broadcast : "");
+    char *space = strchr(s_broad_buffer, ' ');
+    if (space && space > s_broad_buffer && space[1]) {
+        *space = '\n';
+    }
+}
 #endif
 
 #else
@@ -198,13 +386,13 @@ static void build_ui(Window *window) {
     }
 
     s_footer_label = text_layer_create(
-        GRect(0, line_y + 4, full_bounds.size.w, 14)
+        GRect(0, line_y + 3, full_bounds.size.w, 21)
     );
 
     if (s_footer_label) {
         text_layer_set_font(
             s_footer_label,
-            fonts_get_system_font(FONT_KEY_GOTHIC_14)
+            fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD)
         );
 
         text_layer_set_text_alignment(
@@ -219,7 +407,7 @@ static void build_ui(Window *window) {
 
         text_layer_set_text_color(
             s_footer_label,
-            GColorDarkGray
+            GColorDukeBlue
         );
 
         text_layer_set_background_color(
@@ -231,6 +419,23 @@ static void build_ui(Window *window) {
             window_layer,
             text_layer_get_layer(s_footer_label)
         );
+    }
+
+    // Future freshness indicator: centered immediately above the divider.
+    // This leaves GAME INFO below the line uncluttered and avoids round-edge
+    // clipping. Only the Gabbro placement is changed.
+    s_update_age = text_layer_create(
+        GRect(40, line_y - 21, full_bounds.size.w - 80, 18)
+    );
+    if (s_update_age) {
+        text_layer_set_font(s_update_age,
+            fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD));
+        text_layer_set_text_alignment(s_update_age,
+            GTextAlignmentCenter);
+        text_layer_set_text_color(s_update_age, GColorDarkGray);
+        text_layer_set_background_color(s_update_age, GColorClear);
+        text_layer_set_text(s_update_age, "Updated --");
+        layer_add_child(window_layer, text_layer_get_layer(s_update_age));
     }
 
     s_round_footer_buffer[0] = '\0';
@@ -262,7 +467,8 @@ static void build_ui(Window *window) {
         line_count++;
     }
 
-    int text_start_y = line_y + 16;
+    // Start below the larger GAME INFO caption.
+    int text_start_y = line_y + 24;
 
     if (line_count == 2) {
         text_start_y += 8;
@@ -282,9 +488,9 @@ static void build_ui(Window *window) {
     if (s_time) {
         text_layer_set_font(
             s_time,
-            fonts_get_system_font(
-                FONT_KEY_GOTHIC_18_BOLD
-            )
+            fitted_footer_font(s_round_footer_buffer,
+                full_bounds.size.w - 40,
+                full_bounds.size.h - text_start_y - 4, true)
         );
 
         text_layer_set_text_alignment(
@@ -314,39 +520,65 @@ static void build_ui(Window *window) {
 
     // EMERY RECTANGULAR FOOTER
 
-    snprintf(
-        s_date_buffer,
-        sizeof(s_date_buffer),
-        "%s",
-        details_str
+    // This is only a visual placeholder for the upcoming cache work. It is
+    // deliberately not labelled "Now" until a real update timestamp exists.
+    s_update_age = text_layer_create(
+        GRect(full_bounds.size.w - 82,
+              STATUS_BAR_LAYER_HEIGHT + 3, 77, 20)
     );
-
-    snprintf(
-        s_broad_buffer,
-        sizeof(s_broad_buffer),
-        "%s",
-        broadcast_str ? broadcast_str : ""
-    );
-
-    bool has_newline_broad = false;
-
-    for (int i = 0; s_broad_buffer[i]; i++) {
-        if (s_broad_buffer[i] == ' ') {
-            s_broad_buffer[i] = '\n';
-            has_newline_broad = true;
-            break;
-        }
+    if (s_update_age) {
+        text_layer_set_font(s_update_age,
+            fonts_get_system_font(FONT_KEY_GOTHIC_14));
+        text_layer_set_text_alignment(s_update_age,
+            GTextAlignmentRight);
+        text_layer_set_text_color(s_update_age, GColorWhite);
+        text_layer_set_background_color(s_update_age, GColorClear);
+        text_layer_set_text(s_update_age, "Updated --");
+        layer_add_child(window_layer, text_layer_get_layer(s_update_age));
     }
 
-    int line_y = full_bounds.size.h - 60;
+    // Keep GAME INFO at Gothic 18 Bold. Reserve its measured width first,
+    // then fit the weekday and broadcaster into the two side columns.
+    // The center column remains centered on the screen.
+    GFont caption_font = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
+    GSize caption_size = graphics_text_layout_get_content_size(
+        "GAME INFO", caption_font, GRect(0, 0, 2048, 240),
+        GTextOverflowModeWordWrap, GTextAlignmentCenter);
+    int16_t center_w = caption_size.w + 4;
+    if (center_w < 72) center_w = 72;
+    // Keep at least 50 pixels for each side. A very long caption would
+    // use the smaller bold font instead of clipping the neighbors.
+    if (center_w > full_bounds.size.w - 100) {
+        caption_font = fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
+        caption_size = graphics_text_layout_get_content_size(
+            "GAME INFO", caption_font, GRect(0, 0, 2048, 240),
+            GTextOverflowModeWordWrap, GTextAlignmentCenter);
+        center_w = caption_size.w + 4;
+    }
+    const int16_t side_w = (full_bounds.size.w - center_w) / 2;
+    center_w = full_bounds.size.w - 2 * side_w;
+    const int16_t line_y = full_bounds.size.h - 60;
+    const int16_t top_y = line_y + 2;
+    const int16_t top_h = 29;
+    const int16_t bottom_y = top_y + top_h;
+    const int16_t bottom_h = full_bounds.size.h - bottom_y - 2;
 
-    int side_w = 64;
-    int margin = 2;
+    format_emery_date(details_str, side_w - 2);
+    format_emery_broadcaster(broadcast_str);
 
-    int center_w =
-        full_bounds.size.w -
-        (side_w * 2) -
-        (margin * 2);
+    // Split date and broadcaster only after formatting, preserving each
+    // nonempty line in a dedicated row and independent TextLayer.
+    char *date_bottom = strchr(s_date_buffer, '\n');
+    if (date_bottom) {
+        *date_bottom = '\0';
+        ++date_bottom;
+    }
+
+    char *broadcast_bottom = strchr(s_broad_buffer, '\n');
+    if (broadcast_bottom) {
+        *broadcast_bottom = '\0';
+        ++broadcast_bottom;
+    }
 
     s_footer_line = text_layer_create(
         GRect(0, line_y, full_bounds.size.w, 2)
@@ -364,183 +596,62 @@ static void build_ui(Window *window) {
         );
     }
 
-    s_footer_label = text_layer_create(
-        GRect(0, line_y + 4, full_bounds.size.w, 14)
-    );
-
-    if (s_footer_label) {
-        text_layer_set_font(
-            s_footer_label,
-            fonts_get_system_font(FONT_KEY_GOTHIC_14)
-        );
-
-        text_layer_set_text_alignment(
-            s_footer_label,
-            GTextAlignmentCenter
-        );
-
-        text_layer_set_text(
-            s_footer_label,
-            "GAME INFO"
-        );
-
-        text_layer_set_text_color(
-            s_footer_label,
-            GColorDarkGray
-        );
-
-        text_layer_set_background_color(
-            s_footer_label,
-            GColorClear
-        );
-
-        layer_add_child(
-            window_layer,
-            text_layer_get_layer(s_footer_label)
-        );
+    // Two 1-pixel rules define full-height footer columns and stop 3 px
+    // above the screen bottom, with two pixels of text clearance.
+    s_emery_left_sep_x = side_w;
+    s_emery_right_sep_x = side_w + center_w;
+    s_footer_separators = layer_create(
+        GRect(0, top_y, full_bounds.size.w,
+              full_bounds.size.h - top_y - 3));
+    if (s_footer_separators) {
+        layer_set_update_proc(s_footer_separators,
+                              draw_emery_footer_separators);
+        layer_add_child(window_layer, s_footer_separators);
     }
 
-    // Center: game time
-    // Positioned at line_y + 18 so GOTHIC_18_BOLD has clean breathing room
-    // below "GAME INFO" without any risk of wrapping.
-    s_time = text_layer_create(
-        GRect(
-            margin + side_w,
-            line_y + 18,
-            center_w,
-            42
-        )
-    );
+    const int16_t gap = 2;
+    const int16_t side_inner_w = side_w - gap;
+    const int16_t center_inner_w = center_w - 2 * gap;
 
-    if (s_time) {
-        GFont t_font =
-            strlen(time_str) >= 11
-                ? fonts_get_system_font(
-                    FONT_KEY_GOTHIC_14_BOLD)
-                : fonts_get_system_font(
-                    FONT_KEY_GOTHIC_18_BOLD);
+    const GRect left_top = GRect(0, top_y, side_inner_w, top_h);
+    const GRect center_top = GRect(side_w + gap, top_y,
+                                  center_inner_w, top_h);
+    const GRect right_top = GRect(side_w + center_w + gap, top_y,
+                                  side_inner_w, top_h);
+    const GRect left_bottom = GRect(0, bottom_y, side_inner_w, bottom_h);
+    const GRect center_bottom = GRect(side_w + gap, bottom_y,
+                                     center_inner_w, bottom_h);
+    const GRect right_bottom = GRect(side_w + center_w + gap, bottom_y,
+                                    side_inner_w, bottom_h);
 
-        text_layer_set_font(s_time, t_font);
+    s_details = create_emery_row_text(
+        window_layer, left_top, s_date_buffer,
+        fitted_emery_top_font(s_date_buffer, side_inner_w, top_h),
+        GColorBlack, true);
 
-        text_layer_set_text_alignment(
-            s_time,
-            GTextAlignmentCenter
-        );
+    s_footer_label = create_emery_row_text(
+        window_layer, center_top, "GAME INFO",
+        caption_font, GColorBlack, true);
 
-        text_layer_set_overflow_mode(
-            s_time,
-            GTextOverflowModeTrailingEllipsis
-        );
+    s_broadcast = create_emery_row_text(
+        window_layer, right_top, s_broad_buffer,
+        fitted_emery_top_font(s_broad_buffer, side_inner_w, top_h),
+        GColorBlack, true);
 
-        text_layer_set_text(s_time, time_str);
+    s_details_bottom = create_emery_row_text(
+        window_layer, left_bottom, date_bottom,
+        fitted_emery_row_font(date_bottom, side_inner_w, bottom_h),
+        GColorBlack, false);
 
-        text_layer_set_background_color(
-            s_time,
-            GColorClear
-        );
+    s_time = create_emery_row_text(
+        window_layer, center_bottom, time_str,
+        fitted_emery_row_font(time_str, center_inner_w, bottom_h),
+        GColorBlack, false);
 
-        layer_add_child(
-            window_layer,
-            text_layer_get_layer(s_time)
-        );
-    }
-
-    // Left: date/details
-
-    GFont d_font =
-        strlen(s_date_buffer) >= 9
-            ? fonts_get_system_font(
-                FONT_KEY_GOTHIC_14_BOLD)
-            : fonts_get_system_font(
-                FONT_KEY_GOTHIC_18_BOLD);
-
-    s_details = text_layer_create(
-        GRect(2, line_y + 14, side_w - 2, 46)
-    );
-
-    if (s_details) {
-        text_layer_set_font(s_details, d_font);
-
-        text_layer_set_text_alignment(
-            s_details,
-            GTextAlignmentLeft
-        );
-
-        text_layer_set_overflow_mode(
-            s_details,
-            GTextOverflowModeWordWrap
-        );
-
-        text_layer_set_text(
-            s_details,
-            s_date_buffer
-        );
-
-        text_layer_set_background_color(
-            s_details,
-            GColorClear
-        );
-
-        layer_add_child(
-            window_layer,
-            text_layer_get_layer(s_details)
-        );
-    }
-
-    // Right: broadcast
-
-    GFont b_font =
-        fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
-
-    if (!has_newline_broad &&
-        strlen(s_broad_buffer) >= 10) {
-        b_font =
-            fonts_get_system_font(FONT_KEY_GOTHIC_14);
-    } else if (!has_newline_broad &&
-               strlen(s_broad_buffer) >= 8) {
-        b_font =
-            fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
-    }
-
-    s_broadcast = text_layer_create(
-        GRect(
-            full_bounds.size.w - side_w,
-            line_y + 14,
-            side_w - 2,
-            46
-        )
-    );
-
-    if (s_broadcast) {
-        text_layer_set_font(s_broadcast, b_font);
-
-        text_layer_set_text_alignment(
-            s_broadcast,
-            GTextAlignmentRight
-        );
-
-        text_layer_set_overflow_mode(
-            s_broadcast,
-            has_newline_broad
-                ? GTextOverflowModeWordWrap
-                : GTextOverflowModeTrailingEllipsis
-        );
-
-        text_layer_set_text(
-            s_broadcast,
-            s_broad_buffer
-        );
-
-        text_layer_set_background_color(
-            s_broadcast,
-            GColorClear
-        );
-
-        layer_add_child(
-            window_layer,
-            text_layer_get_layer(s_broadcast)
-        );
-    }
+    s_broadcast_bottom = create_emery_row_text(
+        window_layer, right_bottom, broadcast_bottom,
+        fitted_emery_row_font(broadcast_bottom, side_inner_w, bottom_h),
+        GColorBlack, false);
 
     bounds.size.h -= header_height + 74;
 
@@ -685,6 +796,11 @@ static void tear_down_ui(void) {
         s_details = NULL;
     }
 
+    if (s_details_bottom) {
+        text_layer_destroy(s_details_bottom);
+        s_details_bottom = NULL;
+    }
+
     if (s_time) {
         text_layer_destroy(s_time);
         s_time = NULL;
@@ -695,6 +811,11 @@ static void tear_down_ui(void) {
         s_broadcast = NULL;
     }
 
+    if (s_broadcast_bottom) {
+        text_layer_destroy(s_broadcast_bottom);
+        s_broadcast_bottom = NULL;
+    }
+
     if (s_footer_label) {
         text_layer_destroy(s_footer_label);
         s_footer_label = NULL;
@@ -703,6 +824,16 @@ static void tear_down_ui(void) {
     if (s_footer_line) {
         text_layer_destroy(s_footer_line);
         s_footer_line = NULL;
+    }
+
+    if (s_footer_separators) {
+        layer_destroy(s_footer_separators);
+        s_footer_separators = NULL;
+    }
+
+    if (s_update_age) {
+        text_layer_destroy(s_update_age);
+        s_update_age = NULL;
     }
 
     if (s_score) {

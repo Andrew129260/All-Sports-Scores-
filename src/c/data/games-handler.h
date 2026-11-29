@@ -13,7 +13,8 @@ void handle_request_games(
     Sport sport,
     int league_index,
     GameListSuccessCallback on_success,
-    GameListErrorCallback on_error
+    GameListErrorCallback on_error,
+    bool force_refresh
 );
 
 void handle_clear_games(void);

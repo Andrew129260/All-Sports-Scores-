@@ -1,4 +1,3 @@
-
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +11,6 @@
 #include "../../data/models.h"
 #include "../../data/comms.h"
 #include "../../data/games-handler.h"
-
 static Window *gamesWindow;
 static StatusBarLayer *s_status_bar;
 static HeaderLayer *s_header;
@@ -71,7 +69,7 @@ static int16_t s_touch_start_y = 0;
 // =========================================================
 
 static void on_games_error(AppError error);
-static void refresh_games(Sport sport);
+static void refresh_games(Sport sport, bool force_refresh);
 static void error_click_config_provider(void *context);
 
 static void rebuild_favorite_sections(void) {
@@ -160,7 +158,7 @@ static void error_touch_handler(const TouchEvent *event, void *context) {
     // Short tap anywhere on the error/empty screen -> Retry
     if (abs(dx) < 15 && abs(dy) < 15 && !refreshing) {
         vibes_short_pulse();
-        refresh_games(s_sport);
+        refresh_games(s_sport, true);
     }
 }
 #endif
@@ -194,7 +192,7 @@ static void disable_error_touch(void) {
 
 static void error_select_click_handler(ClickRecognizerRef recognizer, void *context) {
     if (!refreshing && s_window_loaded) {
-        refresh_games(s_sport);
+        refresh_games(s_sport, true);
     }
 }
 
@@ -452,7 +450,7 @@ static void save_menu_scroll_position(void) {
 // REFRESH
 // =========================================================
 
-static void refresh_games(Sport sport) {
+static void refresh_games(Sport sport, bool force_refresh) {
     if (!gamesWindow) return;
 
     // Preserve the current selection before clearing the game list.
@@ -530,7 +528,8 @@ static void refresh_games(Sport sport) {
         }
     }
 
-    handle_request_games(sport, s_league_index, on_games_loaded, on_games_error);
+    handle_request_games(sport, s_league_index, on_games_loaded,
+                         on_games_error, force_refresh);
 }
 
 
@@ -710,7 +709,7 @@ static void menu_draw_row_callback(GContext *ctx, const Layer *cell_layer, MenuI
     int game_index = game_index_for_menu_cell(cell_index);
     if (game_index < 0) return;
 
-    bool selected = menu_layer_is_index_selected(s_menu_layer, cell_index);
+    bool selected = menu_cell_layer_is_highlighted(cell_layer);
     menu_cell_game_large_draw(ctx, cell_layer, selected, &games[game_index]);
 }
 
@@ -734,6 +733,11 @@ static void push_score_screen_callback(void *data) {
 static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, void *callback_context) {
     int game_index = game_index_for_menu_cell(cell_index);
     if (game_index >= 0) {
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+        menu_layer_set_selected_index(menu_layer, *cell_index,
+                                      MenuRowAlignCenter, false);
+        layer_mark_dirty(menu_layer_get_layer(menu_layer));
+#endif
         s_pending_game = &games[game_index];
 
         if (s_pending_game != NULL) {
@@ -741,13 +745,19 @@ static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, v
                 app_timer_cancel(s_push_timer);
                 s_push_timer = NULL;
             }
-            s_push_timer = app_timer_register(100, push_score_screen_callback, NULL);
+            s_push_timer = app_timer_register(
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+                80,
+#else
+                100,
+#endif
+                push_score_screen_callback, NULL);
             if (!s_push_timer) {
                 push_score_screen_callback(NULL);
             }
         }
     } else if (!refreshing) {
-        refresh_games(s_sport);
+        refresh_games(s_sport, true);
     }
 }
 
@@ -854,7 +864,7 @@ static void initialise_ui(Window *window) {
     }
 
     build_menu_layer(window);
-    refresh_games(s_sport);
+    refresh_games(s_sport, false);
 }
 
 static void destroy_ui(Window *window) {
@@ -969,7 +979,7 @@ void show_games_menu(Sport sport, int league_index) {
                 );
             }
 
-            refresh_games(s_sport);
+            refresh_games(s_sport, false);
         }
         return;
     }

@@ -13,11 +13,36 @@ static StatusBarLayer *s_status_bar;
 static HeaderLayer *s_header;
 static MenuIndex s_saved_scroll_pos = {0, 0};
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+#define TOUCH_SELECTION_DELAY_MS 80
+static AppTimer *s_navigation_timer;
+static Sport s_pending_sport;
+
+static void cancel_pending_navigation(void) {
+    if (s_navigation_timer) {
+        app_timer_cancel(s_navigation_timer);
+        s_navigation_timer = NULL;
+    }
+}
+
+static void open_selected_sport(void *context) {
+    s_navigation_timer = NULL;
+    if (!s_window || window_stack_get_top_window() != s_window) return;
+
+    if (s_pending_sport == Favorites) {
+        show_games_menu(Favorites, -1);
+    } else {
+        show_league_menu(s_pending_sport);
+    }
+}
+#endif
+
 static uint16_t menu_get_num_rows_callback(MenuLayer *menu_layer, uint16_t section_index, void *data) {
     return NUM_SPORTS; 
 }
 
 static int16_t menu_get_row_height_callback(MenuLayer *menu_layer, MenuIndex *cell_index, void *data) {
+    // Restore the responsive, compact original row heights on every watch.
     return PBL_IF_ROUND_ELSE(60, 44);
 }
 
@@ -29,23 +54,38 @@ static void menu_draw_header_callback(GContext* ctx, const Layer *cell_layer, ui
     #if defined(PBL_ROUND)
     GRect bounds = layer_get_bounds(cell_layer);
     graphics_context_set_text_color(ctx, GColorDukeBlue);
-    graphics_draw_text(ctx, "All Sports", fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD), bounds, GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    graphics_draw_text(ctx, "All Sports",
+        fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
+        bounds, GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
     #endif
 }
 
 static void menu_draw_row_callback(GContext* ctx, const Layer *cell_layer, MenuIndex *cell_index, void *data) {
     Sport sport = (Sport)cell_index->row;
     GBitmap *icon = image_cache_get_sport_icon(sport);
+    // Standard MenuLayer drawing is cheap and matches the original sizing.
     menu_cell_basic_draw(ctx, cell_layer, sport_get_name(sport), NULL, icon);
 }
 
 static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, void *data) {
     Sport sport = (Sport)cell_index->row;
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    // Touch taps can activate a row before the highlighted frame is drawn.
+    // Select it explicitly and allow one frame before opening the next menu.
+    menu_layer_set_selected_index(menu_layer, *cell_index, MenuRowAlignCenter, false);
+    layer_mark_dirty(menu_layer_get_layer(menu_layer));
+    s_pending_sport = sport;
+    cancel_pending_navigation();
+    s_navigation_timer = app_timer_register(
+        TOUCH_SELECTION_DELAY_MS, open_selected_sport, NULL);
+    if (!s_navigation_timer) open_selected_sport(NULL);
+#else
     if (sport == Favorites) {
         show_games_menu(Favorites, -1);
     } else {
         show_league_menu(sport);
     }
+#endif
 }
 
 static void build_menu_layer(Window *window) {
@@ -117,6 +157,9 @@ static void initialise_ui(Window *window) {
 }
 
 static void destroy_ui(Window *window) {
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    cancel_pending_navigation();
+#endif
     destroy_menu_layer();
     if (s_status_bar) { status_bar_layer_destroy(s_status_bar); s_status_bar = NULL; }
     #if !defined(PBL_ROUND)

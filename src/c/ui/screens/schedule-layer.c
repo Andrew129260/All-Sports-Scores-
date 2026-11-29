@@ -30,6 +30,27 @@ static void draw_star(GContext *ctx, GPoint center, bool filled) {
 }
 #endif
 
+#if defined(PBL_PLATFORM_GABBRO)
+// A scheduled game's record is not a live score, but the short records still
+// deserve to be easy to read. Use 28 bold when it fits and shrink only for
+// wider records (for example 15-7-5).
+static GFont fitted_gabbro_record_font(const char *text, int16_t width) {
+    const char *keys[] = {
+        FONT_KEY_GOTHIC_28_BOLD,
+        FONT_KEY_GOTHIC_24_BOLD,
+        FONT_KEY_GOTHIC_18_BOLD
+    };
+    for (int i = 0; i < 3; ++i) {
+        GFont font = fonts_get_system_font(keys[i]);
+        GSize size = graphics_text_layout_get_content_size(
+            text ? text : "", font, GRect(0, 0, 2048, 60),
+            GTextOverflowModeWordWrap, GTextAlignmentCenter);
+        if (size.w <= width) return font;
+    }
+    return fonts_get_system_font(keys[2]);
+}
+#endif
+
 static void schedule_update_proc(Layer *layer, GContext *ctx) {
     Game **game_ptr = (Game **)layer_get_data(layer);
     if (!game_ptr || !*game_ptr) return;
@@ -70,6 +91,10 @@ static void schedule_update_proc(Layer *layer, GContext *ctx) {
 
         team_y = 16;
         rec_y = 48;
+
+        #if defined(PBL_PLATFORM_GABBRO)
+            rec_y = 52;
+        #endif
     #endif
 
     int side_pad = 0;
@@ -82,11 +107,22 @@ static void schedule_update_proc(Layer *layer, GContext *ctx) {
     const char *t1_rec = game->team1.record ? game->team1.record : "";
     const char *t2_rec = game->team2.record ? game->team2.record : "";
 
+    GFont t1_rec_font = font_rec;
+    GFont t2_rec_font = font_rec;
+    int record_h = 28;
+
+    #if defined(PBL_PLATFORM_GABBRO)
+        int rec_w = half_w - side_pad - 2;
+        t1_rec_font = fitted_gabbro_record_font(t1_rec, rec_w);
+        t2_rec_font = fitted_gabbro_record_font(t2_rec, rec_w);
+        record_h = 36;
+    #endif
+
     graphics_draw_text(ctx, t1_name, font_team, GRect(side_pad, team_y, half_w - side_pad - 2, 32), GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
     graphics_draw_text(ctx, t2_name, font_team, GRect(half_w + 2, team_y, half_w - side_pad - 2, 32), GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
 
-    graphics_draw_text(ctx, t1_rec, font_rec, GRect(side_pad, rec_y, half_w - side_pad - 2, 28), GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
-    graphics_draw_text(ctx, t2_rec, font_rec, GRect(half_w + 2, rec_y, half_w - side_pad - 2, 28), GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    graphics_draw_text(ctx, t1_rec, t1_rec_font, GRect(side_pad, rec_y, half_w - side_pad - 2, record_h), GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    graphics_draw_text(ctx, t2_rec, t2_rec_font, GRect(half_w + 2, rec_y, half_w - side_pad - 2, record_h), GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
 }
 
 Layer *schedule_layer_create(GRect bounds, Game *game) {

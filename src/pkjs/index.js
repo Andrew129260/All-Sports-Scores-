@@ -25,7 +25,9 @@ Pebble.addEventListener('appmessage', function(e) {
             
             // Check if the watch requested a specific folder, otherwise default to null
             const leagueIndex = ("LEAGUE_INDEX" in dict) ? dict["LEAGUE_INDEX"] : null;
-            console.log("LOAD_GAMES, sport = ", sport, " leagueIndex = ", leagueIndex);
+            const forceRefresh = dict["FORCE_REFRESH"] === 1;
+            console.log("LOAD_GAMES, sport = ", sport, " leagueIndex = ", leagueIndex,
+                " forceRefresh = ", forceRefresh);
             
             api.getGames(
                 sport, 
@@ -35,7 +37,8 @@ Pebble.addEventListener('appmessage', function(e) {
                 },
                 function() {
                     comms.sendGameListError(requestID);
-                }
+                },
+                forceRefresh
             );
             break;
 
@@ -60,6 +63,16 @@ Pebble.addEventListener('appmessage', function(e) {
             const favoriteTeam = new models.FavoriteTeam(favoriteSport, favoriteTeamID.toString());
             const added = storage.updateFavorite(favoriteTeam);
             comms.sendFavoritesResult(requestID, added);
+
+            // Removing a team must remove its local Timeline pins as well.
+            // A shared matchup stays pinned if its other team is a favorite.
+            if (!added) {
+                api.removeTimelinePinsForUnfavorite(
+                    favoriteSport,
+                    favoriteTeamID,
+                    storage.storedFavorites()
+                );
+            }
 
             // AUTOMATED TIMELINE PUSH:
             // This force-triggers the API to fetch current games for all favorites 
