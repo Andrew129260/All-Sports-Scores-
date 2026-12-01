@@ -86,6 +86,8 @@ function load() {
     alwaysFail = true;
     const unavailable = await load();
     assert.strictEqual(headerRequests, 3);
-    assert.strictEqual(unavailable.error, true);
-    console.log('Cold discovery failure shows retryable network error: passed');
+    // Version 114 added an emergency bootstrap of known Cricket series IDs.
+    // A valid series response must now succeed even with no discovery cache.
+    assert.deepStrictEqual(unavailable.games.map(game => game.id), ['88280001']);
+    console.log('Cold discovery failure recovers through bootstrap series: passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

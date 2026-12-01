@@ -22,14 +22,15 @@ void image_cache_deinit(void) {
 }
 
 GBitmap* image_cache_get_sport_icon(Sport sport) {
-    if (sport >= NUM_SPORTS) {
+    unsigned int idx = (unsigned int)sport;
+    if (idx >= (unsigned int)NUM_SPORTS) {
         return NULL; 
     }
 
     // LAZY LOAD: If the image hasn't been loaded into RAM yet, load it now.
-    if (s_sport_icons[sport] == NULL) {
-        s_sport_icons[sport] = gbitmap_create_with_resource(sport_get_icon_res_small((Sport)sport));
+    if (s_sport_icons[idx] == NULL) {
+        s_sport_icons[idx] = gbitmap_create_with_resource(sport_get_icon_res_small((Sport)idx));
     }
     
-    return s_sport_icons[sport];
+    return s_sport_icons[idx];
 }

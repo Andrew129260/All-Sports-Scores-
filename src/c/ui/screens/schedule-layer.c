@@ -51,6 +51,26 @@ static GFont fitted_gabbro_record_font(const char *text, int16_t width) {
 }
 #endif
 
+#if defined(PBL_PLATFORM_EMERY)
+// Scheduled games show team records in place of scores. Give short records
+// more weight on Emery while keeping long records inside their columns.
+static GFont fitted_emery_record_font(const char *text, int16_t width) {
+    const char *keys[] = {
+        FONT_KEY_GOTHIC_28_BOLD,
+        FONT_KEY_GOTHIC_24_BOLD,
+        FONT_KEY_GOTHIC_18_BOLD
+    };
+    for (int i = 0; i < 3; ++i) {
+        GFont font = fonts_get_system_font(keys[i]);
+        GSize size = graphics_text_layout_get_content_size(
+            text ? text : "", font, GRect(0, 0, 2048, 60),
+            GTextOverflowModeWordWrap, GTextAlignmentCenter);
+        if (size.w <= width) return font;
+    }
+    return fonts_get_system_font(keys[2]);
+}
+#endif
+
 static void schedule_update_proc(Layer *layer, GContext *ctx) {
     Game **game_ptr = (Game **)layer_get_data(layer);
     if (!game_ptr || !*game_ptr) return;
@@ -110,6 +130,13 @@ static void schedule_update_proc(Layer *layer, GContext *ctx) {
     GFont t1_rec_font = font_rec;
     GFont t2_rec_font = font_rec;
     int record_h = 28;
+
+    #if defined(PBL_PLATFORM_EMERY)
+        int rec_w = half_w - side_pad - 2;
+        t1_rec_font = fitted_emery_record_font(t1_rec, rec_w);
+        t2_rec_font = fitted_emery_record_font(t2_rec, rec_w);
+        record_h = 36;
+    #endif
 
     #if defined(PBL_PLATFORM_GABBRO)
         int rec_w = half_w - side_pad - 2;

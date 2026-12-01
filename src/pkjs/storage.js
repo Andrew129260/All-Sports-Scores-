@@ -84,6 +84,7 @@ function updateFavorite(favoriteTeam) {
 }
 
 module.exports = {
+    normalizeFavoriteTeamID: normalizeFavoriteTeamID,
     storedFavorites: storedFavorites,
     updateFavorite: updateFavorite
 };

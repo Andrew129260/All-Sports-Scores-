@@ -65,15 +65,15 @@ function getGame(id, sport) {
 }
 
 (async () => {
-    // A Test that started five days ago and is Final must still be available
-    // from Current, but older results should eventually age out.
+    // Multi-day Cricket finals can start earlier than the seven-day lookback.
+    // We preserve bounded extra start coverage when the final is first seen.
     replies = () => ({ status: 200, events: [
         gameEvent('9501', 5, 'STATUS_FINAL'),
         gameEvent('9502', 8, 'STATUS_FINAL')
     ] });
 
     const cricket = await getGames(models.sports.CRICKET, 2); // IPL Current
-    assert.deepStrictEqual(cricket.map(g => g.id), ['9501']);
+    assert.deepStrictEqual(cricket.map(g => g.id), ['9501', '9502']);
     console.log('Cricket recently finished multi-day match: passed');
 
     replies = () => ({ status: 200, events: [

@@ -1,7 +1,7 @@
 #include "pebble.h"
 #include "league-menu.h"
 #include "../../image-cache.h"
-#include "games-menu.h"
+#include "game-category-menu.h"
 #include "../layers/header.h"
 static Window *s_window;
 static MenuLayer *s_menu_layer;
@@ -10,6 +10,9 @@ static HeaderLayer *s_header;
 static Sport s_current_sport;
 // Keep this capacity synchronized with the largest folder list below.
 static char* s_leagues[16];
+// ESPN endpoint indexes are preserved. Tennis/Cricket legacy Past endpoints
+// become on-demand sources inside Finished Games instead of visible leagues.
+static int s_league_indices[16];
 static int s_num_leagues = 0;
 static HeaderData s_header_data;
 static MenuIndex s_saved_scroll_pos = {0, 0};
@@ -29,12 +32,15 @@ static void cancel_pending_navigation(void) {
 static void open_selected_league(void *context) {
     s_navigation_timer = NULL;
     if (s_window && window_stack_get_top_window() == s_window) {
-        show_games_menu(s_current_sport, s_pending_league);
+        show_game_category_menu(s_current_sport,
+                                s_league_indices[s_pending_league],
+                                s_leagues[s_pending_league]);
     }
 }
 #endif
 
 static void load_league_folders(void) {
+    for (int i = 0; i < 16; i++) s_league_indices[i] = i;
     switch (s_current_sport) {
         case SportNFL:
             s_leagues[0] = "NFL";
@@ -90,19 +96,17 @@ static void load_league_folders(void) {
             break;
         case SportCricket:
             s_leagues[0] = "International";
-            s_leagues[1] = "Int'l Past";
-            s_leagues[2] = "IPL";
-            s_leagues[3] = "IPL Past";
-            s_leagues[4] = "Major League Cricket";
-            s_leagues[5] = "MLC Past";
-            s_num_leagues = 6;
+            s_leagues[1] = "IPL";
+            s_leagues[2] = "Major League Cricket";
+            s_league_indices[1] = 2;
+            s_league_indices[2] = 4;
+            s_num_leagues = 3;
             break;
         case SportTennis:
             s_leagues[0] = "ATP";
-            s_leagues[1] = "ATP Past";
-            s_leagues[2] = "WTA";
-            s_leagues[3] = "WTA Past";
-            s_num_leagues = 4;
+            s_leagues[1] = "WTA";
+            s_league_indices[1] = 2;
+            s_num_leagues = 2;
             break;
         case SportAFL:
             s_leagues[0] = "AFL";
@@ -172,7 +176,9 @@ static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, v
         TOUCH_SELECTION_DELAY_MS, open_selected_league, NULL);
     if (!s_navigation_timer) open_selected_league(NULL);
 #else
-    show_games_menu(s_current_sport, cell_index->row);
+    show_game_category_menu(s_current_sport,
+                            s_league_indices[cell_index->row],
+                            s_leagues[cell_index->row]);
 #endif
 }
 

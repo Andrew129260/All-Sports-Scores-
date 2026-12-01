@@ -5,6 +5,7 @@
 #include "games-handler.h"
 #include "favorites-handler.h"
 #include "prefs-handler.h"
+#include "../ui/screens/game-category-menu.h"
 // =========================================================
 // MEMORY CONFIGURATION
 // =========================================================
@@ -30,7 +31,9 @@ static void inbox_received_callback(
         "Received JS message"
     );
 
-    if (dict_find(iter, MESSAGE_KEY_SEND_GAME_LIST)) {
+    if (dict_find(iter, MESSAGE_KEY_PRELOAD_RESULT)) {
+        handle_game_category_preload_result(iter);
+    } else if (dict_find(iter, MESSAGE_KEY_SEND_GAME_LIST)) {
         handle_games_recieved(iter);
     } else if (dict_find(iter, MESSAGE_KEY_SEND_GAME_UPDATE)) {
         handle_game_update_recieved(iter);
@@ -89,7 +92,9 @@ static void outbox_failed_callback(
 
     if (!iter) return;
 
-    if (dict_find(iter, MESSAGE_KEY_ADD_FAVORITE_SPORT)) {
+    if (dict_find(iter, MESSAGE_KEY_PRELOAD_LEAGUE)) {
+        handle_game_category_preload_send_failed(iter);
+    } else if (dict_find(iter, MESSAGE_KEY_ADD_FAVORITE_SPORT)) {
         handle_favorite_outbox_failed(iter);
     } else {
         handle_game_outbox_failed(iter);

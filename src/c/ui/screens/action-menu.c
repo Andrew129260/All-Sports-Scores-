@@ -26,11 +26,21 @@ static uint32_t s_menu_session_id = 0;
 static uint32_t s_op_session_id = 0;
 static int s_pending_team_id = -1;
 static AppTimer *s_op_watchdog_timer = NULL;
+static AppTimer *s_game_info_timer = NULL;
+static bool s_open_game_info_after_close = false;
 
 static MenuAction refresh_game = ACTION_REFRESH_GAME;
 static MenuAction team_1 = ACTION_TEAM_1;
 static MenuAction team_2 = ACTION_TEAM_2;
 static MenuAction broadcast = ACTION_BROADCAST;
+static MenuAction game_info = ACTION_GAME_INFO;
+
+static void open_game_info_after_menu(void *data) {
+    (void)data;
+    s_game_info_timer = NULL;
+    // The score screen verifies that it is still the top window.
+    score_screen_open_breakdown();
+}
 
 // Static label buffers (ActionMenu still allocates its own internal window/level objects).
 static char s_team_1_buffer[32];
@@ -235,6 +245,12 @@ static void action_click_callback(ActionMenu *menu, const ActionMenuItem *perfor
             vibes_short_pulse();
             break;
 
+        case ACTION_GAME_INFO:
+            // Allow ActionMenu's normal close to finish before pushing the
+            // breakdown window. No freeze or result window is needed.
+            s_open_game_info_after_close = true;
+            break;
+
         default:
             break;
     }
@@ -250,6 +266,8 @@ static void action_menu_did_close(ActionMenu *action_menu, const ActionMenuItem 
         s_pending_team_id = -1;
     }
 
+    const bool open_game_info = s_open_game_info_after_close;
+    s_open_game_info_after_close = false;
     s_action_menu = NULL;
     s_game = NULL;
 
@@ -257,15 +275,22 @@ static void action_menu_did_close(ActionMenu *action_menu, const ActionMenuItem 
         action_menu_hierarchy_destroy(s_level, NULL, NULL);
         s_level = NULL;
     }
+
+    if (open_game_info) {
+        if (s_game_info_timer) app_timer_cancel(s_game_info_timer);
+        s_game_info_timer = app_timer_register(
+            60, open_game_info_after_menu, NULL);
+    }
 }
 
 void game_action_menu_open(Game *game) {
     if (!game || s_action_menu || s_level || s_op_in_progress) return;
 
-    s_level = action_menu_level_create(4);
+    s_level = action_menu_level_create(5);
     if (!s_level) return;
 
     s_menu_session_id++;
+    s_open_game_info_after_close = false;
     s_pending_team_id = -1;
     s_game = game;
 
@@ -287,6 +312,7 @@ void game_action_menu_open(Game *game) {
     action_menu_level_add_action(s_level, s_labels.team_1_label, action_click_callback, &team_1);
     action_menu_level_add_action(s_level, s_labels.team_2_label, action_click_callback, &team_2);
     action_menu_level_add_action(s_level, s_broadcast_buffer, action_click_callback, &broadcast);
+    action_menu_level_add_action(s_level, "Game Info", action_click_callback, &game_info);
 
     ActionMenuConfig config_temp = {0};
     config_temp.root_level = s_level;

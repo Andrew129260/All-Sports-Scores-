@@ -1,29 +1,52 @@
 const models = require('./models');
 const storage = require('./storage');
 
-console.log("--- BUSTING CACHE: VERSION 114 ---");
-
 // Pebble watch-side Game IDs use signed 32-bit integers.
 const MAX_SIGNED_ID = 2147483647;
+let activeListRequestID = null;
+let activeListGeneration = 0;
+
+function beginGameListRequest(requestID) {
+    activeListRequestID = requestID;
+    // Every new request supersedes any older list's pending send callbacks.
+    activeListGeneration++;
+}
+
+function isActiveList(requestID, generation) {
+    return requestID === activeListRequestID &&
+        generation === activeListGeneration;
+}
+
+// List control packets can also get a transient Bluetooth busy/NACK error,
+// especially when a category is selected during an overlapping preload.
+// Keep retries generation-bound so a new list cannot revive an older one.
+function sendListControl(requestID, payload, onSuccess, onExhausted) {
+    const generation = activeListGeneration;
+    function attemptSend(attempt) {
+        if (!isActiveList(requestID, generation)) return;
+        Pebble.sendAppMessage(payload, function() {
+            if (isActiveList(requestID, generation) && onSuccess) {
+                onSuccess();
+            }
+        }, function(error) {
+            if (!isActiveList(requestID, generation)) return;
+            if (attempt < 2) {
+                setTimeout(function() {
+                    attemptSend(attempt + 1);
+                }, 200 * (attempt + 1));
+            } else if (onExhausted) {
+                onExhausted(error);
+            }
+        });
+    }
+    attemptSend(0);
+}
 
 // =========================================================
 // LEGACY FAVORITE ID NORMALIZATION
 // =========================================================
 
-function normalizeFavoriteTeamID(teamID) {
-    const parsedId = parseInt(teamID, 10);
-
-    // Legacy FIBA migration: 14,000,000 range -> 13,000,000 range.
-    if (
-        !isNaN(parsedId) &&
-        parsedId >= 14000000 &&
-        parsedId < 15000000
-    ) {
-        return String(parsedId - 1000000);
-    }
-
-    return String(teamID);
-}
+const normalizeFavoriteTeamID = storage.normalizeFavoriteTeamID;
 
 // =========================================================
 // GAME STATUS SORTING
@@ -109,7 +132,11 @@ function safeParseInt(val) {
 // GAME LIST
 // =========================================================
 
-function sendGameList(requestID, games) {
+function sendGameList(requestID, games, gameCategory) {
+    if (activeListRequestID === null) beginGameListRequest(requestID);
+    if (activeListRequestID !== requestID) return;
+    const generation = activeListGeneration;
+
     if (!games || games.length === 0) {
         sendEmptyGameList(requestID);
         return;
@@ -127,7 +154,9 @@ function sendGameList(requestID, games) {
         g => g.sport !== outgoingGames[0].sport
     );
 
-    if (hasMultipleSports) {
+    // Explicit category results are already ordered in api.js (particularly
+    // Finished, newest first). Do not undo that ordering before the watch cap.
+    if (hasMultipleSports && !(gameCategory >= 0 && gameCategory <= 2)) {
         outgoingGames.sort(function(a, b) {
             const weightA = getGameStatusWeight(a);
             const weightB = getGameStatusWeight(b);
@@ -188,19 +217,21 @@ function sendGameList(requestID, games) {
 
     const favorites = storage.storedFavorites();
 
-    Pebble.sendAppMessage(
-        initDict,
-
+    sendListControl(requestID, initDict,
         function() {
+            if (!isActiveList(requestID, generation)) return;
             sendGameListItem(
                 requestID,
                 outgoingGames,
                 0,
-                favorites
+                favorites,
+                generation,
+                0
             );
         },
 
         function(error) {
+            if (!isActiveList(requestID, generation)) return;
             console.log(
                 "[GAME LIST] Initialization failed: " +
                 JSON.stringify(error)
@@ -219,8 +250,11 @@ function sendGameListItem(
     requestID,
     games,
     index,
-    favorites
+    favorites,
+    generation,
+    attempt
 ) {
+    if (!isActiveList(requestID, generation)) return;
     if (index >= games.length) return;
 
     const game = games[index];
@@ -307,23 +341,37 @@ function sendGameListItem(
         dict,
 
         function() {
+            if (!isActiveList(requestID, generation)) return;
             if (index + 1 < games.length) {
                 sendGameListItem(
                     requestID,
                     games,
                     index + 1,
-                    favorites
+                    favorites,
+                    generation,
+                    0
                 );
             }
         },
 
         function(error) {
+            if (!isActiveList(requestID, generation)) return;
             console.log(
                 "[GAME LIST] Transmission failed at " +
                 index + ": " + JSON.stringify(error)
             );
-
-            sendGameListError(requestID);
+            // At most two bounded retries for transient phone/Bluetooth busy
+            // conditions. A superseding request cancels these callbacks too.
+            if (attempt < 2) {
+                setTimeout(function() {
+                    if (isActiveList(requestID, generation)) {
+                        sendGameListItem(requestID, games, index, favorites,
+                            generation, attempt + 1);
+                    }
+                }, 200 * (attempt + 1));
+            } else {
+                sendGameListError(requestID);
+            }
         }
     );
 }
@@ -333,19 +381,18 @@ function sendGameListItem(
 // =========================================================
 
 function sendEmptyGameList(requestID) {
-    Pebble.sendAppMessage(
+    sendListControl(requestID,
         {
             REQUEST_ID: requestID,
             SEND_GAME_LIST: models.gameslistdata.NO_GAMES
         },
-
         function() {},
-
         function(error) {
             console.log(
                 "[GAME LIST] Empty response failed: " +
                 JSON.stringify(error)
             );
+            sendGameListError(requestID);
         }
     );
 }
@@ -355,14 +402,15 @@ function sendEmptyGameList(requestID) {
 // =========================================================
 
 function sendGameListError(requestID) {
-    Pebble.sendAppMessage(
+    if (activeListRequestID !== null &&
+        activeListRequestID !== requestID) return;
+    if (activeListRequestID === null) beginGameListRequest(requestID);
+    sendListControl(requestID,
         {
             REQUEST_ID: requestID,
             SEND_GAME_LIST: models.gameslistdata.NETWORK_ERROR
         },
-
         function() {},
-
         function(error) {
             console.log(
                 "[GAME LIST] Error response failed: " +
@@ -525,6 +573,7 @@ function sendFavoritesResult(requestID, result) {
 // =========================================================
 
 module.exports = {
+    beginGameListRequest,
     sendGameList,
     sendGameListError,
     sendGameUpdate,

@@ -1,10 +1,12 @@
 #include <stdbool.h>
+#include <time.h>
 
 #ifndef MODELS_H_
 #define MODELS_H_
 
 typedef enum {
-    GamesListItem, GamesListLastItem, GamesListNoGames, GamesListNetworkError
+    GamesListItem, GamesListLastItem, GamesListNoGames, GamesListNetworkError,
+    GamesListInitArray = 4
 } GamesListState;
 
 typedef enum {
@@ -29,6 +31,15 @@ typedef enum {
     SportAFL = 9, 
     SportMMA = 10
 } Sport;
+
+// Keep in sync with api.js categoryForGame(). -1 preserves the original
+// Favorites/all-games request behavior.
+typedef enum {
+    GameCategoryAll = -1,
+    GameCategoryLive = 0,
+    GameCategoryUpcoming = 1,
+    GameCategoryFinished = 2
+} GameCategory;
 
 typedef enum {
     Team1, Team2, None,
@@ -55,6 +66,11 @@ typedef struct Game
     char* details;
     char* summary;
     char* broadcast;
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    // The last time this watch received fresh data for this game.
+    // Kept per game so opening a screen later doesn't reset its age.
+    time_t received_at;
+#endif
 } Game;
 
 int sport_get_icon_res_small(Sport sport);

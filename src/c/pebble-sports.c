@@ -1,5 +1,6 @@
 #include "pebble.h"
 #include "ui/screens/sports-menu.h"
+#include "ui/screens/game-category-menu.h"
 #include "data/comms.h"
 #include "data/prefs-handler.h"
 #include "image-cache.h"
@@ -21,6 +22,7 @@ static void init() {
 
 static void deinit() {
     destroy_comms();
+    hide_game_category_menu();
     hide_sports_menu();
     
     // Clean up memory on exit

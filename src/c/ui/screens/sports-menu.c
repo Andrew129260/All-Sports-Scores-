@@ -2,6 +2,7 @@
 #include "sports-menu.h"
 #include "league-menu.h"
 #include "games-menu.h"
+#include "game-category-menu.h"
 #include "../../data/models.h"
 #include "../layers/header.h"
 #include "../../image-cache.h" 
@@ -30,7 +31,7 @@ static void open_selected_sport(void *context) {
     if (!s_window || window_stack_get_top_window() != s_window) return;
 
     if (s_pending_sport == Favorites) {
-        show_games_menu(Favorites, -1);
+        show_game_category_menu(Favorites, -1, "Favorites");
     } else {
         show_league_menu(s_pending_sport);
     }
@@ -81,7 +82,7 @@ static void menu_select_callback(MenuLayer *menu_layer, MenuIndex *cell_index, v
     if (!s_navigation_timer) open_selected_sport(NULL);
 #else
     if (sport == Favorites) {
-        show_games_menu(Favorites, -1);
+        show_game_category_menu(Favorites, -1, "Favorites");
     } else {
         show_league_menu(sport);
     }

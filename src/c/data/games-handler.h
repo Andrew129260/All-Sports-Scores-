@@ -12,6 +12,7 @@ typedef void (*BreakdownSuccessCallback)(const char *breakdown_text);
 void handle_request_games(
     Sport sport,
     int league_index,
+    GameCategory category,
     GameListSuccessCallback on_success,
     GameListErrorCallback on_error,
     bool force_refresh

@@ -258,6 +258,12 @@ static void score_update_proc(
     rec_y = 48;
     score_y = 52;
 
+#if defined(PBL_PLATFORM_EMERY)
+    // Keep Gabbro's tuned placement unchanged. Emery has room for a clearer
+    // record above the large score without touching the footer geometry.
+    font_rec = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
+#endif
+
 #endif
 
     // -----------------------------------------------------
@@ -372,6 +378,12 @@ static void score_update_proc(
     if (record_showing) {
         score_y += 12;
 
+        int record_h = 18;
+#if defined(PBL_PLATFORM_EMERY)
+        score_y += 4;
+        record_h = 24;
+#endif
+
         graphics_draw_text(
             ctx,
             t1_rec,
@@ -380,7 +392,7 @@ static void score_update_proc(
                 side_pad,
                 rec_y,
                 half_w - side_pad - 4,
-                18
+                record_h
             ),
             GTextOverflowModeTrailingEllipsis,
             GTextAlignmentCenter,
@@ -395,7 +407,7 @@ static void score_update_proc(
                 half_w + 4,
                 rec_y,
                 half_w - side_pad - 4,
-                18
+                record_h
             ),
             GTextOverflowModeTrailingEllipsis,
             GTextAlignmentCenter,

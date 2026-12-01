@@ -9,6 +9,9 @@ static Window *s_window = NULL;
 
 static StatusBarLayer *s_status_bar = NULL;
 static TextLayer *s_text_layer = NULL;
+#if !defined(PBL_PLATFORM_EMERY) && !defined(PBL_PLATFORM_GABBRO)
+static ScrollLayer *s_scroll_layer = NULL;
+#endif
 static Layer *s_header_layer = NULL;
 
 static char s_breakdown_buffer[512];
@@ -190,7 +193,18 @@ static void window_load(Window *window) {
 #endif
     );
 
+    // The Emery and Gabbro breakdown presentation is intentionally frozen.
+    // Only older platforms gain scrolling with the new ActionMenu entry.
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
     s_text_layer = text_layer_create(text_bounds);
+#else
+    s_scroll_layer = scroll_layer_create(text_bounds);
+    GRect text_frame = GRect(0, 0, text_bounds.size.w,
+        2000);
+    // Measure an unconstrained text height before sizing the scroll
+    // content. This branch is exclusive to the four legacy platforms.
+    s_text_layer = text_layer_create(s_scroll_layer ? text_frame : text_bounds);
+#endif
 
     if (!s_text_layer) {
         APP_LOG(
@@ -236,10 +250,35 @@ static void window_load(Window *window) {
         s_breakdown_buffer
     );
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
     layer_add_child(
         window_layer,
         text_layer_get_layer(s_text_layer)
     );
+#else
+    if (s_scroll_layer) {
+        scroll_layer_add_child(s_scroll_layer,
+            text_layer_get_layer(s_text_layer));
+        layer_add_child(window_layer, scroll_layer_get_layer(s_scroll_layer));
+#if defined(PBL_PLATFORM_CHALK)
+        // Text flow must be enabled after BOTH layers are in the hierarchy.
+        scroll_layer_set_paging(s_scroll_layer, true);
+        text_layer_enable_screen_text_flow_and_paging(s_text_layer, 4);
+#endif
+        GSize content_size = text_layer_get_content_size(s_text_layer);
+        int16_t content_height = content_size.h + 24;
+        if (content_height < text_bounds.size.h) {
+            content_height = text_bounds.size.h;
+        }
+        layer_set_frame(text_layer_get_layer(s_text_layer),
+            GRect(0, 0, text_bounds.size.w, content_height));
+        scroll_layer_set_content_size(s_scroll_layer,
+            GSize(text_bounds.size.w, content_height));
+        scroll_layer_set_click_config_onto_window(s_scroll_layer, window);
+    } else {
+        layer_add_child(window_layer, text_layer_get_layer(s_text_layer));
+    }
+#endif
 }
 
 // =========================================================
@@ -256,6 +295,13 @@ static void window_unload(Window *window) {
         text_layer_destroy(s_text_layer);
         s_text_layer = NULL;
     }
+
+#if !defined(PBL_PLATFORM_EMERY) && !defined(PBL_PLATFORM_GABBRO)
+    if (s_scroll_layer) {
+        scroll_layer_destroy(s_scroll_layer);
+        s_scroll_layer = NULL;
+    }
+#endif
 
     // Destroy the header before its bitmap.
     if (s_header_layer) {

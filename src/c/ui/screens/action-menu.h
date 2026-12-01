@@ -3,7 +3,8 @@
 
 #include "../../data/models.h"
 typedef enum  {
-    ACTION_REFRESH_GAME, ACTION_TEAM_1, ACTION_TEAM_2, ACTION_BROADCAST
+    ACTION_REFRESH_GAME, ACTION_TEAM_1, ACTION_TEAM_2,
+    ACTION_BROADCAST, ACTION_GAME_INFO
 } MenuAction;
 
 typedef struct {

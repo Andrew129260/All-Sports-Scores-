@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "../../data/models.h"
 #include "../../data/comms.h"
@@ -44,6 +45,41 @@ Game *g_game = NULL;
 static bool s_ui_built = false;
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+
+// This is the watch-side receipt time for the displayed game's data, not
+// the time the user opened this screen and not an invented ESPN timestamp.
+// Keep the existing TextLayer frames and choose a shorter label if Emery's
+// narrow top-right field cannot fit the full 12-hour/24-hour string.
+static char s_score_update_label[32];
+
+static const char *score_update_label(GFont font, int16_t max_width) {
+    if (!g_game || g_game->received_at == 0) return "Updated --";
+
+    struct tm *local = localtime(&g_game->received_at);
+    if (!local) return "Updated --";
+
+    char clock_text[16];
+    if (clock_is_24h_style()) {
+        snprintf(clock_text, sizeof(clock_text), "%02d:%02d",
+                 local->tm_hour, local->tm_min);
+    } else {
+        int hour = local->tm_hour % 12;
+        if (!hour) hour = 12;
+        snprintf(clock_text, sizeof(clock_text), "%d:%02d%s", hour,
+                 local->tm_min, local->tm_hour < 12 ? "am" : "pm");
+    }
+
+    const char *prefixes[] = {"Updated ", "Upd ", ""};
+    for (int i = 0; i < 3; i++) {
+        snprintf(s_score_update_label, sizeof(s_score_update_label),
+                 "%s%s", prefixes[i], clock_text);
+        GSize size = graphics_text_layout_get_content_size(
+            s_score_update_label, font, GRect(0, 0, 2048, 30),
+            GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft);
+        if (size.w <= max_width) break;
+    }
+    return s_score_update_label;
+}
 
 // Gabbro uses a single centered footer block, which is measured separately.
 #if defined(PBL_ROUND)
@@ -201,6 +237,7 @@ static GFont fitted_emery_top_font(const char *text,
                                    int16_t width, int16_t height) {
     const char *keys[] = {
         FONT_KEY_GOTHIC_18_BOLD,
+        FONT_KEY_GOTHIC_18,
         FONT_KEY_GOTHIC_14_BOLD,
         FONT_KEY_GOTHIC_14
     };
@@ -211,7 +248,7 @@ static GFont fitted_emery_top_font(const char *text,
         return fonts_get_system_font(FONT_KEY_GOTHIC_14);
     }
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         GFont font = fonts_get_system_font(keys[i]);
         GSize size = graphics_text_layout_get_content_size(
             text, font, GRect(0, 0, 2048, 240),
@@ -421,9 +458,8 @@ static void build_ui(Window *window) {
         );
     }
 
-    // Future freshness indicator: centered immediately above the divider.
-    // This leaves GAME INFO below the line uncluttered and avoids round-edge
-    // clipping. Only the Gabbro placement is changed.
+    // Last data receipt, centered above the divider. Keep the established
+    // Gabbro frame, text alignment and styling exactly as before.
     s_update_age = text_layer_create(
         GRect(40, line_y - 21, full_bounds.size.w - 80, 18)
     );
@@ -434,7 +470,9 @@ static void build_ui(Window *window) {
             GTextAlignmentCenter);
         text_layer_set_text_color(s_update_age, GColorDarkGray);
         text_layer_set_background_color(s_update_age, GColorClear);
-        text_layer_set_text(s_update_age, "Updated --");
+        text_layer_set_text(s_update_age, score_update_label(
+            fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
+            full_bounds.size.w - 80));
         layer_add_child(window_layer, text_layer_get_layer(s_update_age));
     }
 
@@ -520,8 +558,8 @@ static void build_ui(Window *window) {
 
     // EMERY RECTANGULAR FOOTER
 
-    // This is only a visual placeholder for the upcoming cache work. It is
-    // deliberately not labelled "Now" until a real update timestamp exists.
+    // Show the actual per-game watch receipt time in the existing compact
+    // Emery header location; only the text changes, never its geometry.
     s_update_age = text_layer_create(
         GRect(full_bounds.size.w - 82,
               STATUS_BAR_LAYER_HEIGHT + 3, 77, 20)
@@ -533,7 +571,8 @@ static void build_ui(Window *window) {
             GTextAlignmentRight);
         text_layer_set_text_color(s_update_age, GColorWhite);
         text_layer_set_background_color(s_update_age, GColorClear);
-        text_layer_set_text(s_update_age, "Updated --");
+        text_layer_set_text(s_update_age, score_update_label(
+            fonts_get_system_font(FONT_KEY_GOTHIC_14), 77));
         layer_add_child(window_layer, text_layer_get_layer(s_update_age));
     }
 
@@ -878,6 +917,11 @@ static void refresh_callback(GameUpdateResult state) {
     }
 }
 
+#endif // Emery / Gabbro-specific score-screen rendering and controls
+
+// Game Info is shared by the direct Select/touch controls on newer watches
+// and the ActionMenu on the four legacy platforms. Keep all layout code above
+// entirely platform-specific and unchanged.
 static bool is_final_status(const char *time_str) {
     if (!time_str) return false;
 
@@ -958,19 +1002,33 @@ static void trigger_breakdown(void) {
     const bool is_canceled =
         strcmp(details, "Canceled") == 0;
 
+    const char *special_status = NULL;
+    if (strcmp(details, "Abandoned") == 0) {
+        special_status = "Match Abandoned";
+    } else if (strcmp(details, "No Contest") == 0) {
+        special_status = "No Contest";
+    } else if (strcmp(details, "Forfeit") == 0) {
+        special_status = "Match Forfeit";
+    } else if (strcmp(details, "Delayed") == 0) {
+        special_status = "Match Delayed";
+    } else if (strcmp(details, "Status Pending") == 0) {
+        special_status = "Status Pending";
+    }
+
     const bool is_scheduled =
         !has_score &&
         !is_final &&
         !is_live &&
         !is_postponed &&
-        !is_canceled;
+        !is_canceled &&
+        !special_status;
 
     /*
      * Scheduled, postponed, and canceled games can display clear
      * status and team records directly from watch data without an
      * unnecessary ESPN breakdown request.
      */
-    if (is_scheduled || is_postponed || is_canceled) {
+    if (is_scheduled || is_postponed || is_canceled || special_status) {
         static char s_pregame_buffer[128];
 
         const char *t1_name =
@@ -989,12 +1047,13 @@ static void trigger_breakdown(void) {
                 ? g_game->team2.record
                 : "N/A";
 
-        if (is_postponed || is_canceled) {
+        if (is_postponed || is_canceled || special_status) {
             snprintf(
                 s_pregame_buffer,
                 sizeof(s_pregame_buffer),
                 "%s\n\nTeam Records:\n%s: %s\n%s: %s",
-                is_postponed ? "Match Postponed" : "Match Canceled",
+                is_postponed ? "Match Postponed" :
+                    is_canceled ? "Match Canceled" : special_status,
                 t1_name,
                 t1_rec,
                 t2_name,
@@ -1032,6 +1091,16 @@ static void trigger_breakdown(void) {
         on_breakdown_error
     );
 }
+
+void score_screen_open_breakdown(void) {
+    if (!g_game || !scoreWindow ||
+        window_stack_get_top_window() != scoreWindow) {
+        return;
+    }
+    trigger_breakdown();
+}
+
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
 
 // Select: breakdown
 static void select_click_handler(

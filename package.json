@@ -45,7 +45,11 @@
             "LEAGUE_INDEX",
             "REQUEST_BREAKDOWN",
             "LOAD_BREAKDOWN",
-            "FORCE_REFRESH"
+            "FORCE_REFRESH",
+            "GAME_CATEGORY",
+            "PRELOAD_LEAGUE",
+            "PRELOAD_RESULT",
+            "PRELOAD_UPDATED_AT"
         ],
         "projectType": "native",
         "resources": {
@@ -289,5 +293,5 @@
             "watchface": false
         }
     },
-    "version": "10.5.0"
+    "version": "11.0.0"
 }

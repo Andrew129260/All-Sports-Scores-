@@ -28,8 +28,10 @@ static int game_count;
 static Game *games;
 static Sport s_sport;
 static int s_league_index = -1;
+static GameCategory s_category = GameCategoryAll;
 static bool refreshing;
 static bool s_window_loaded = false;
+static bool s_known_empty_favorites = false;
 static HeaderData s_header_data;
 
 static MenuIndex s_saved_scroll_pos = {0, 0};
@@ -382,8 +384,15 @@ static void on_games_error(AppError error) {
     // Use layer_get_bounds so origin.x is always 0 even during push animations!
     GRect bounds = layer_get_bounds(window_layer);
 
-    if (error == NoGames && s_sport == Favorites) {
-        // Favorites empty-state instructions
+    if (error == NoGames && s_sport == Favorites &&
+        s_category != GameCategoryAll) {
+        const char *empty_title = s_category == GameCategoryLive
+            ? "No Live Games" : s_category == GameCategoryUpcoming
+                ? "No Upcoming Games" : "No Finished Games";
+        create_native_status_screen(window_layer, empty_title,
+            "No matching favorite games in this time window", 70);
+    } else if (error == NoGames && s_sport == Favorites) {
+        // Legacy all-Favorites empty-state instructions
         create_native_status_screen(
             window_layer,
             "No Favorites",
@@ -528,7 +537,7 @@ static void refresh_games(Sport sport, bool force_refresh) {
         }
     }
 
-    handle_request_games(sport, s_league_index, on_games_loaded,
+    handle_request_games(sport, s_league_index, s_category, on_games_loaded,
                          on_games_error, force_refresh);
 }
 
@@ -864,7 +873,11 @@ static void initialise_ui(Window *window) {
     }
 
     build_menu_layer(window);
-    refresh_games(s_sport, false);
+    if (s_known_empty_favorites) {
+        on_games_error(NoGames);
+    } else {
+        refresh_games(s_sport, false);
+    }
 }
 
 static void destroy_ui(Window *window) {
@@ -934,8 +947,10 @@ static void window_unload(Window *window) {
 // PUBLIC WINDOW API
 // =========================================================
 
-void show_games_menu(Sport sport, int league_index) {
-    bool league_changed = (s_sport != sport || s_league_index != league_index);
+static void show_games_menu_internal(Sport sport, int league_index,
+                                     GameCategory category, bool known_empty) {
+    bool league_changed = (s_sport != sport || s_league_index != league_index ||
+                           s_category != category);
 
     if (league_changed) {
         s_saved_scroll_pos.section = 0;
@@ -944,6 +959,8 @@ void show_games_menu(Sport sport, int league_index) {
 
     s_league_index = league_index;
     s_sport = sport;
+    s_category = category;
+    s_known_empty_favorites = known_empty;
 
     if (!gamesWindow) {
         gamesWindow = window_create();
@@ -979,7 +996,12 @@ void show_games_menu(Sport sport, int league_index) {
                 );
             }
 
-            refresh_games(s_sport, false);
+            if (s_known_empty_favorites) {
+                handle_clear_games();
+                on_games_error(NoGames);
+            } else {
+                refresh_games(s_sport, false);
+            }
         }
         return;
     }
@@ -996,6 +1018,20 @@ void show_games_menu(Sport sport, int league_index) {
     }
 
     window_stack_push(gamesWindow, true);
+}
+
+void show_games_menu_with_category(Sport sport, int league_index,
+                                   GameCategory category) {
+    show_games_menu_internal(sport, league_index, category, false);
+}
+
+// Favorites keep their original direct route and unchanged game ordering.
+void show_games_menu(Sport sport, int league_index) {
+    show_games_menu_internal(sport, league_index, GameCategoryAll, false);
+}
+
+void show_games_menu_empty_favorites(void) {
+    show_games_menu_internal(Favorites, -1, GameCategoryAll, true);
 }
 
 void hide_games_menu(void) {

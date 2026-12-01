@@ -1,5 +1,6 @@
 #include "pebble.h"
 #include "prefs-handler.h"
+#include <string.h>
 ClaySettings clay_settings;
 
 static void save_settings(ClaySettings new) {
@@ -16,8 +17,11 @@ void load_settings() {
 
 void handle_config_recieved(DictionaryIterator *iter) {
     APP_LOG(APP_LOG_LEVEL_DEBUG, "recieved config change");
+    if (!iter) return;
     Tuple *records_tuple = dict_find(iter, MESSAGE_KEY_CONFIG_SHOW_RECORDS);
-    if(records_tuple) {
+    if (records_tuple && records_tuple->type == TUPLE_CSTRING &&
+        records_tuple->length > 0 &&
+        memchr(records_tuple->value->cstring, '\0', records_tuple->length)) {
         char *records_value = records_tuple->value->cstring;
         APP_LOG(APP_LOG_LEVEL_DEBUG, "recieved config change, records_value = %s", records_value);
         ShowRecordSetting show_record_setting = (strcmp(records_value, "never")==0) ? ShowRecordNever : (strcmp(records_value, "always")==0) ? ShowRecordAlways : ShowRecordFinalOnly;

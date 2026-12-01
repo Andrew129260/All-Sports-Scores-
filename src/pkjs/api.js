@@ -18,10 +18,10 @@
  * 3. Never let a stale start timestamp hide a game that is actually LIVE.
  *    This matters especially for multi-day Cricket Test matches.
  *
- * 4. Past folders avoid fragile multi-day ranges.
+ * 4. Past folders use bounded, on-demand historical requests.
  *    Tennis/IPL/MLC use single-day requests. International Cricket Past uses
- *    recently discovered numeric series IDs instead of the obsolete 8039/8040
- *    buckets.
+ *    recently discovered numeric series IDs and a capped second phase of
+ *    single-day queries drawn from ESPN's published match calendars.
  *
  * 5. Past folders are strictly historical.
  *    ESPN Tennis scoreboards sometimes return live/current matches even when
@@ -56,20 +56,25 @@
  * Recognize STATUS_FINAL_* and ESPN's completed flag, while keeping actual
  * in-progress matches visible despite stale start dates (Cricket Tests).
  *
- * Sparse MMA schedules need more lead time: the PFL feed returned a Dec 19
- * card 21 days ahead, outside the former generic 14-day window. MMA uses
- * 30 days; Tennis deliberately stays at 7 to avoid giant future brackets.
+ * Sparse MMA schedules sometimes need more lead time: the PFL feed returned
+ * a Dec 19 card 21 days ahead. Earlier versions allowed MMA a 30-day horizon;
+ * version 10.6 applies the requested seven-day window to ALL sports.
  *
  * International Cricket Past is an OPEN COVERAGE QUESTION: discovery found
  * 14 active series; the 14 series requests with limit=100 parsed 28 matches,
- * but zero qualified as finished games 2-14 days old. This does NOT prove
+ * but zero qualified as finished games 2-14 days old in that older build.
+ * This does NOT prove
  * no historical matches exist. Investigate targeted single-day dates= calls
  * before expanding retrieval; never fan out blindly to 14 x 13 requests.
+ * The Emery emulator confirmed numeric-series date RANGES return HTTP 404.
+ * Past instead uses single days from a series' whitelist calendar when
+ * available, and otherwise keeps the existing feed and archive as fallback.
  * IPL/MLC and many other leagues may be genuinely out of season.
  *
  * Cache scope matters: the phone's bounded game-list cache lasts seconds or
- * minutes and is not an offline score archive. The persistent 21-day Cricket
- * cache stores discovered SERIES IDS, not games. Refresh bypasses list cache.
+ * minutes, distinct from the new 7-day *confirmed final scores* archive.
+ * The persistent 21-day Cricket cache stores discovered SERIES IDS, not games.
+ * Refresh bypasses the short-lived list cache, not stored final results.
  * Regression coverage: tests/js/data-pull-regression.test.js.
  */
 
@@ -92,6 +97,19 @@ const DAILY_SCOREBOARD_LEAGUES = new Set([
     "NFL", "NCAAF", "NHL", "NCAA Hockey",
     "NBA", "NCAAM", "NCAAW"
 ]);
+
+// ESPN's default Soccer/URC/UFC scoreboards may roll to the next fixtures
+// overnight. Historical requests are ONLY made when Finished is opened;
+// normal preload, Live and Upcoming stay as lightweight as before.
+function needsDatedCategoryBackfill(sport, endpoint, category) {
+    if (!endpoint || endpoint.isPast) return false;
+    if (DAILY_SCOREBOARD_LEAGUES.has(endpoint.league)) return true;
+    return category === GAME_CATEGORY_FINISHED && (
+        sport == models.sports.MLS ||
+        endpoint.league === "URC" ||
+        endpoint.league === "UFC"
+    );
+}
 
 
 /*
@@ -132,6 +150,9 @@ function scoreboardCacheKey(sport, gameId) {
  * Bound entries to avoid retaining many large Tennis/Cricket lists in RAM.
  */
 const GAME_LIST_CACHE_MAX_ENTRIES = 8;
+// Preserve a fair share of each status for category menus. A 150-game
+// college scoreboard must not crowd all finished games out of the cache.
+const GAME_LIST_CACHE_PER_CATEGORY = 150;
 const GAME_LIST_CACHE_LIVE_MS = 45 * 1000;
 const GAME_LIST_CACHE_UPCOMING_MS = 2 * 60 * 1000;
 const GAME_LIST_CACHE_FINAL_MS = 3 * 60 * 1000;
@@ -157,7 +178,10 @@ function readGameListCache(key) {
     // Refresh insertion order for bounded least-recently-used eviction.
     gameListCache.delete(key);
     gameListCache.set(key, entry);
-    return entry.games.slice();
+    return {
+        games: entry.games.slice(),
+        fetchedAtMs: entry.fetchedAtMs
+    };
 }
 
 function saveGameListCache(key, games) {
@@ -169,15 +193,262 @@ function saveGameListCache(key, games) {
                 ? GAME_LIST_CACHE_UPCOMING_MS
                 : GAME_LIST_CACHE_FINAL_MS;
 
+    const fetchedAtMs = Date.now();
     gameListCache.delete(key);
     gameListCache.set(key, {
         games: games.slice(),
-        expiresAt: Date.now() + ttl
+        fetchedAtMs: fetchedAtMs,
+        expiresAt: fetchedAtMs + ttl
     });
 
     while (gameListCache.size > GAME_LIST_CACHE_MAX_ENTRIES) {
         gameListCache.delete(gameListCache.keys().next().value);
     }
+    return fetchedAtMs;
+}
+
+// These names are about the game status, not the ESPN folder/competition.
+// Postponed and canceled fixtures stay visible under Upcoming with their
+// explicit status rather than silently disappearing from every category.
+const GAME_CATEGORY_LIVE = 0;
+const GAME_CATEGORY_UPCOMING = 1;
+const GAME_CATEGORY_FINISHED = 2;
+const GAME_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const FINISHED_ARCHIVE_KEY = 'finished_game_archive_v1';
+const FINISHED_ARCHIVE_MAX_GAMES = 1200;
+let finishedArchiveCache = null;
+
+function categoryForGame(game) {
+    const details = String(game.details || '').trim().toUpperCase();
+    if (details === 'LIVE') return GAME_CATEGORY_LIVE;
+    if (String(game.time || '').trim().toUpperCase() === 'FINAL') {
+        return GAME_CATEGORY_FINISHED;
+    }
+    return GAME_CATEGORY_UPCOMING;
+}
+
+function gameStartMs(game) {
+    const start = game && game.startTime;
+    const ms = start instanceof Date ? start.getTime() : Date.parse(start);
+    return Number.isFinite(ms) ? ms : NaN;
+}
+
+function belongsInWindow(game, category, nowMs) {
+    if (categoryForGame(game) !== category) return false;
+    if (category === GAME_CATEGORY_LIVE) return true;
+    const start = gameStartMs(game);
+    if (!Number.isFinite(start)) return false;
+    if (category === GAME_CATEGORY_FINISHED) {
+        // Five-day Cricket Tests may start before the seven-day window but
+        // finish inside it. Prefer when we first verified their final status.
+        const observed = Number(game._firstFinalSeenAtMs) || 0;
+        const effective = game.sport == models.sports.CRICKET && observed &&
+            start < nowMs - GAME_WINDOW_MS &&
+            start >= nowMs - 12 * 24 * 60 * 60 * 1000
+                ? observed : start;
+        return effective >= nowMs - GAME_WINDOW_MS && effective <= nowMs;
+    }
+    const status = String(game.details || '').trim().toUpperCase();
+    // Keep a bounded record of postponed/canceled fixtures in Upcoming,
+    // including those whose original start has already passed.
+    if (status === 'CANCELED' || status === 'CANCELLED' ||
+        status === 'POSTPONED' || status === 'ABANDONED' ||
+        status === 'NO CONTEST' || status === 'FORFEIT') {
+        return start >= nowMs - GAME_WINDOW_MS &&
+            start <= nowMs + GAME_WINDOW_MS;
+    }
+    // ESPN may leave a match SCHEDULED shortly after its actual start.
+    // Do not make it vanish from all three folders during that transition.
+    return start >= nowMs - 30 * 60 * 1000 &&
+        start <= nowMs + GAME_WINDOW_MS;
+}
+
+function sortCategoryGames(games, category) {
+    games.sort((a, b) => {
+        const aTime = gameStartMs(a);
+        const bTime = gameStartMs(b);
+        const diff = (Number.isFinite(aTime) ? aTime : 0) -
+            (Number.isFinite(bTime) ? bTime : 0);
+        return category === GAME_CATEGORY_FINISHED ? -diff : diff;
+    });
+    return games;
+}
+
+// Persist *confirmed finals only*. Live scores still use the short-lived RAM
+// cache above; they must never be promoted to Final just because time passed.
+// This archive is stored in phone localStorage (never watch-side RAM).
+function getFinishedArchive() {
+    if (finishedArchiveCache) return finishedArchiveCache;
+    let raw = [];
+    try {
+        const parsed = JSON.parse(localStorage.getItem(FINISHED_ARCHIVE_KEY));
+        raw = parsed && Array.isArray(parsed.games) ? parsed.games : [];
+    } catch (e) {
+        console.log('[FINISHED ARCHIVE] Cannot read cache: ' + e);
+    }
+    finishedArchiveCache = raw.filter(row => row && row.id &&
+        row.team1 && row.team2 && Number.isFinite(row.firstFinalSeenAtMs))
+        .map(row => {
+            const game = Object.assign({}, row.game || {}, {
+                id: String(row.id), sport: row.sport,
+                team1: row.team1, team2: row.team2,
+                league: row.league || '',
+                startTime: new Date(row.startTime),
+                _firstFinalSeenAtMs: row.firstFinalSeenAtMs,
+                _sourceLeagueIndex: row.sourceLeagueIndex
+            });
+            // Recover exact dated/series scoreboard routes after a PKJS
+            // restart. Only restore ESPN URLs written by this app.
+            if (typeof row.scoreboardUrl === 'string' &&
+                row.scoreboardUrl.startsWith(
+                    'https://site.api.espn.com/apis/site/v2/sports/')) {
+                const key = scoreboardCacheKey(row.sport, row.id);
+                if (!gameScoreboardUrls[key]) {
+                    gameScoreboardUrls[key] = row.scoreboardUrl;
+                    gameScoreboardLeagues[key] = row.league || '';
+                }
+            }
+            return game;
+        }).filter(game => Number.isFinite(gameStartMs(game)) &&
+            game.time === 'Final');
+    pruneFinishedArchive();
+    return finishedArchiveCache;
+}
+
+function pruneFinishedArchive() {
+    if (!finishedArchiveCache) return;
+    const nowMs = Date.now();
+    finishedArchiveCache = finishedArchiveCache.filter(game =>
+        Number(game._firstFinalSeenAtMs) >= nowMs - GAME_WINDOW_MS &&
+        belongsInWindow(game, GAME_CATEGORY_FINISHED, nowMs));
+    finishedArchiveCache.sort((a, b) =>
+        (b._firstFinalSeenAtMs || 0) - (a._firstFinalSeenAtMs || 0));
+    if (finishedArchiveCache.length > FINISHED_ARCHIVE_MAX_GAMES) {
+        finishedArchiveCache.length = FINISHED_ARCHIVE_MAX_GAMES;
+    }
+}
+
+function saveFinishedArchive() {
+    pruneFinishedArchive();
+    const serialize = games => JSON.stringify({games: games.map(game => ({
+        id: String(game.id), sport: game.sport,
+        team1: game.team1, team2: game.team2,
+        league: game.league || '', startTime: game.startTime.toISOString(),
+        firstFinalSeenAtMs: game._firstFinalSeenAtMs,
+        sourceLeagueIndex: game._sourceLeagueIndex,
+        scoreboardUrl: gameScoreboardUrls[
+            scoreboardCacheKey(game.sport, game.id)] || null,
+        game: {
+            score1: game.score1, score2: game.score2,
+            possession: game.possession, time: game.time,
+            details: game.details, broadcast: game.broadcast,
+            summary: game.summary
+        }
+    }))});
+    try {
+        localStorage.setItem(FINISHED_ARCHIVE_KEY,
+            serialize(finishedArchiveCache));
+    } catch (e) {
+        // Phone storage quotas vary; keep a smaller but valid history.
+        finishedArchiveCache = finishedArchiveCache.slice(0, 300);
+        try {
+            localStorage.setItem(FINISHED_ARCHIVE_KEY,
+                serialize(finishedArchiveCache));
+        } catch (nested) {
+            console.log('[FINISHED ARCHIVE] Cannot persist: ' + nested);
+        }
+    }
+}
+
+function rememberFinishedGames(games, sourceLeagueIndex) {
+    if (!games || !games.length) return;
+    const archive = getFinishedArchive();
+    const byId = new Map(archive.map(game => [
+        String(game.sport) + ':' + String(game.id), game
+    ]));
+    const nowMs = Date.now();
+    let changed = false;
+    games.forEach(game => {
+        if (categoryForGame(game) !== GAME_CATEGORY_FINISHED ||
+            !Number.isFinite(gameStartMs(game))) return;
+        const key = String(game.sport) + ':' + String(game.id);
+        const previous = byId.get(key);
+        const observed = previous ? previous._firstFinalSeenAtMs : nowMs;
+        const copy = Object.assign({}, game, {
+            _firstFinalSeenAtMs: observed,
+            _sourceLeagueIndex: sourceLeagueIndex == null
+                ? previous && previous._sourceLeagueIndex
+                : sourceLeagueIndex
+        });
+        if (!belongsInWindow(copy, GAME_CATEGORY_FINISHED, nowMs)) return;
+        if (!previous || previous._sourceLeagueIndex !== copy._sourceLeagueIndex ||
+            previous.score1 !== copy.score1 ||
+            previous.score2 !== copy.score2 ||
+            previous.broadcast !== copy.broadcast ||
+            previous.details !== copy.details ||
+            previous.team1.winner !== copy.team1.winner ||
+            previous.team2.winner !== copy.team2.winner ||
+            previous.team1.record !== copy.team1.record ||
+            previous.team2.record !== copy.team2.record) changed = true;
+        byId.set(key, copy);
+    });
+    if (!changed) return;
+    finishedArchiveCache = Array.from(byId.values());
+    saveFinishedArchive();
+}
+
+function archivedFinishedGames(sport, leagueIndex, favorites) {
+    const favoriteIds = favorites && favorites.length
+        ? new Set(favorites.map(item =>
+            String(item.sport) + ':' + canonicalTimelineTeamID(item.teamID)))
+        : null;
+    const endpoint = sport !== models.sports.FAVORITES &&
+        Number.isInteger(leagueIndex) && leagueIndex >= 0
+            ? getEndpointsForSport(sport)[leagueIndex] : null;
+    return getFinishedArchive().filter(game => {
+        if (sport !== models.sports.FAVORITES && game.sport != sport) return false;
+        // Results discovered through a hidden Cricket/Tennis Past endpoint
+        // also belong to its corresponding visible Current league folder.
+        const linkedPastIndex = pastLeagueIndex(sport, leagueIndex);
+        if (endpoint && game._sourceLeagueIndex !== leagueIndex &&
+            game._sourceLeagueIndex !== linkedPastIndex &&
+            game.league !== endpoint.league) return false;
+        if (favoriteIds &&
+            !favoriteIds.has(String(game.sport) + ':' + String(game.team1.id)) &&
+            !favoriteIds.has(String(game.sport) + ':' + String(game.team2.id))) {
+            return false;
+        }
+        return belongsInWindow(game, GAME_CATEGORY_FINISHED, Date.now());
+    });
+}
+
+function combineCategoryGames(fresh, archive, category) {
+    const byId = new Map();
+    archive.concat(fresh).forEach(game => {
+        if (belongsInWindow(game, category, Date.now())) {
+            byId.set(String(game.sport) + ':' + String(game.id), game);
+        }
+    });
+    return sortCategoryGames(Array.from(byId.values()), category);
+}
+
+function getWatchGameLimit() {
+    const info = typeof Pebble !== 'undefined' &&
+        typeof Pebble.getActiveWatchInfo === 'function'
+            ? Pebble.getActiveWatchInfo() : null;
+    const platform = info ? String(info.platform || '').toLowerCase() : '';
+    return platform === 'emery' || platform === 'gabbro'
+        ? MAX_GAMES_HIGH_MEMORY : MAX_GAMES_DEFAULT;
+}
+
+function boundedLeagueSnapshot(games) {
+    const buckets = [[], [], []];
+    games.forEach(game => {
+        const bucket = buckets[categoryForGame(game)];
+        if (bucket.length < GAME_LIST_CACHE_PER_CATEGORY) bucket.push(game);
+    });
+    // Preserve the original within-category order decided by api.js.
+    return buckets[0].concat(buckets[1], buckets[2]);
 }
 
 function invalidateGameListCacheForSport(sport) {
@@ -204,7 +475,7 @@ function invalidateGameListCacheForSport(sport) {
  *     a few days ago.
  *
  * Each entry is timestamped individually and pruned after 21 days. That is
- * intentionally a little longer than the 14-day Past window.
+ * intentionally longer than the seven-day Finished Games window.
  */
 const CRICKET_SERIES_CACHE_KEY = "cricket_series_cache_v1";
 const CRICKET_SERIES_CACHE_MAX_AGE_MS = 21 * 24 * 60 * 60 * 1000;
@@ -397,6 +668,37 @@ const LEAGUE_OFFSETS = {
     "United Rugby Championship": 35000000
 };
 
+// Derive target leagues from the existing endpoint definitions, avoiding a
+// second manually maintained league-index map. An unmapped or legacy ID
+// preserves the broad sport fallback rather than silently losing favorites.
+function getFavoriteLeaguePlan(sport, teamIDs) {
+    // ESPN athlete and Cricket team IDs can exceed one million, spilling
+    // across our million-wide league namespaces. A live Cricket favorite
+    // 26M + raw ID 1290547 became 27290547 (mistakenly routed to IPL).
+    // Keep broad discovery for these sports so no favorite disappears.
+    if (sport == models.sports.MMA || sport == models.sports.TENNIS ||
+        sport == models.sports.CRICKET) {
+        return null;
+    }
+    const endpoints = getEndpointsForSport(sport);
+    const selected = new Set();
+    for (const rawId of teamIDs) {
+        const id = Number(storage.normalizeFavoriteTeamID(rawId));
+        if (!Number.isSafeInteger(id) || id <= 0) return null;
+        const offset = Math.floor(id / 1000000) * 1000000;
+        if (offset === 0) return null;
+        let found = false;
+        endpoints.forEach((endpoint, index) => {
+            if (!endpoint.isPast && LEAGUE_OFFSETS[endpoint.league] === offset) {
+                selected.add(index);
+                found = true;
+            }
+        });
+        if (!found) return null;
+    }
+    return Array.from(selected).sort((a, b) => a - b);
+}
+
 
 let s_timeline_sync_timer = null;
 let s_timeline_sync_gen = 0;
@@ -428,15 +730,217 @@ function getGames(sport, leagueIndex, onLoad, onError, forceRefresh) {
 
 
 // =========================================================
+// DIVISION MENU: ONE PHONE SNAPSHOT FOR THREE WATCH FOLDERS
+// =========================================================
+// Keep this separate from getGames(): Favorites, Timeline and individual
+// refresh continue using their original request and sorting paths.
+const inFlightDivisionSnapshots = new Map();
+
+function getDivisionSnapshot(sport, leagueIndex, onLoad, onError,
+                             forceRefresh) {
+    const key = String(sport) + ':' + String(leagueIndex);
+    const pending = inFlightDivisionSnapshots.get(key);
+    if (pending && forceRefresh !== true) {
+        // If the user opens a folder before preload finishes, reuse the
+        // in-flight request rather than issuing a second set of HTTP calls.
+        pending.listeners.push({onLoad: onLoad, onError: onError});
+        return;
+    }
+
+    // Every explicit forced Retry supersedes a running fetch, including a
+    // previous forced attempt that may itself have hung or timed out.
+    // Move listeners to the newest attempt and ignore late responses.
+    const listeners = pending
+        ? pending.listeners.concat([{onLoad, onError}])
+        : [{onLoad, onError}];
+    if (pending) pending.superseded = true;
+    const entry = {listeners, forced: forceRefresh === true,
+        superseded: false};
+    inFlightDivisionSnapshots.set(key, entry);
+    const loader = sport == models.sports.FAVORITES
+        ? (success, error) => getFavoriteGames(
+            storage.storedFavorites(), success, error, forceRefresh, true)
+        : (success, error) => getGamesForSport(
+            sport, leagueIndex, success, error, null, forceRefresh, true);
+    loader(function(games, info) {
+        if (entry.superseded) return;
+        if (inFlightDivisionSnapshots.get(key) === entry) {
+            inFlightDivisionSnapshots.delete(key);
+        }
+        listeners.forEach(listener => listener.onLoad(games, info));
+    }, function() {
+        if (entry.superseded) return;
+        if (inFlightDivisionSnapshots.get(key) === entry) {
+            inFlightDivisionSnapshots.delete(key);
+        }
+        const saved = archivedFinishedGames(sport, leagueIndex,
+            sport == models.sports.FAVORITES ? storage.storedFavorites() : null);
+        if (saved.length) {
+            listeners.forEach(listener => listener.onLoad(saved, {
+                updatedAtMs: 0, cached: true, partial: true
+            }));
+        } else {
+            listeners.forEach(listener => listener.onError());
+        }
+    });
+}
+
+function pastLeagueIndex(sport, leagueIndex) {
+    if (sport == models.sports.CRICKET &&
+        (leagueIndex === 0 || leagueIndex === 2 || leagueIndex === 4)) {
+        return leagueIndex + 1;
+    }
+    if (sport == models.sports.TENNIS &&
+        (leagueIndex === 0 || leagueIndex === 2)) {
+        return leagueIndex + 1;
+    }
+    return -1;
+}
+
+// Favorites preload stays lightweight. Only an explicit Upcoming/Finished
+// folder opens these per-league historical/future requests.
+function favoriteSupplementalRequests(favorites, category) {
+    if (category === GAME_CATEGORY_LIVE) return [];
+    const groups = utils.groupBy(favorites, item => item.sport);
+    const requests = [];
+    Object.values(groups).forEach(group => {
+        const sport = group[0].sport;
+        const ids = group.map(item =>
+            storage.normalizeFavoriteTeamID(item.teamID));
+        const endpoints = getEndpointsForSport(sport);
+        const selected = getFavoriteLeaguePlan(sport, ids);
+        // Unknown IDs use the older broad behavior, but only when the
+        // user explicitly opens a category, never on a background refresh.
+        const indices = selected === null
+            ? endpoints.map((endpoint, index) =>
+                endpoint.isPast ? -1 : index).filter(index => index >= 0)
+            : selected;
+
+        // A legacy/unmapped Soccer ID can require a whole-sport fallback.
+        // Keep that discovery, but don't turn one Finished tap into seven
+        // dated requests for every Soccer division (often 90+ requests).
+        const broadUnknownSoccer = selected === null &&
+            sport == models.sports.MLS;
+
+        indices.forEach(index => {
+            const endpoint = endpoints[index];
+            if (!endpoint) return;
+            if (!broadUnknownSoccer &&
+                needsDatedCategoryBackfill(sport, endpoint, category)) {
+                requests.push({sport, index, ids,
+                    days: category === GAME_CATEGORY_FINISHED
+                        ? [-1, -2, -3, -4, -5, -6, -7]
+                        : [2, 3, 4, 5, 6, 7]});
+            }
+            if (category === GAME_CATEGORY_FINISHED) {
+                const pastIndex = pastLeagueIndex(sport, index);
+                if (pastIndex >= 0) {
+                    requests.push({sport, index: pastIndex, ids, days: null});
+                }
+            }
+        });
+    });
+    return requests;
+}
+
+function getDivisionGames(sport, leagueIndex, category, onLoad, onError,
+                          forceRefresh) {
+    getDivisionSnapshot(sport, leagueIndex, function(games) {
+        const archive = category === GAME_CATEGORY_FINISHED
+            ? archivedFinishedGames(sport, leagueIndex,
+                sport == models.sports.FAVORITES ? storage.storedFavorites() : null)
+            : [];
+        const selected = combineCategoryGames(games, archive, category);
+        if (sport === models.sports.FAVORITES) {
+            const requests = favoriteSupplementalRequests(
+                storage.storedFavorites(), category);
+            if (requests.length === 0) {
+                onLoad(selected.slice(0, getWatchGameLimit()));
+                return;
+            }
+            let pending = requests.length;
+            let succeeded = 0;
+            const extra = [];
+            function done() {
+                if (--pending !== 0) return;
+                const merged = combineCategoryGames(extra, selected, category);
+                if (merged.length || succeeded > 0) {
+                    if (category === GAME_CATEGORY_FINISHED && merged.length) {
+                        updateTimelinePins(merged);
+                    }
+                    onLoad(merged.slice(0, getWatchGameLimit()));
+                } else {
+                    onError();
+                }
+            }
+            requests.forEach(request => {
+                getGamesForSport(request.sport, request.index,
+                    function(games) {
+                        extra.push(...games);
+                        succeeded++;
+                        done();
+                    }, done, request.ids, forceRefresh === true, true,
+                    request.days);
+            });
+            return;
+        }
+        const olderFolder = category === GAME_CATEGORY_FINISHED
+            ? pastLeagueIndex(sport, leagueIndex) : -1;
+        // Default scoreboards plus the archive are enough for many leagues.
+        // Date backfill is on demand for known daily leagues and for Finished
+        // Soccer, URC and UFC, whose default feed can roll past yesterday.
+        const endpoint = sport !== models.sports.FAVORITES &&
+            Number.isInteger(leagueIndex) && leagueIndex >= 0
+                ? getEndpointsForSport(sport)[leagueIndex] : null;
+        const offsets = endpoint &&
+            needsDatedCategoryBackfill(sport, endpoint, category)
+                ? (category === GAME_CATEGORY_FINISHED
+                    ? [-1, -2, -3, -4, -5, -6, -7]
+                    : category === GAME_CATEGORY_UPCOMING
+                        ? [2, 3, 4, 5, 6, 7] : null)
+                : null;
+        if (olderFolder < 0 && !offsets) {
+            onLoad(selected.slice(0, getWatchGameLimit()));
+            return;
+        }
+
+        // Cricket/Tennis Past stays lazy. Static IPL/MLC/Tennis use seven
+        // single-day lookups; International Cricket separately consults
+        // each series' published calendar with a global request cap.
+        // Other listed leagues backfill on category entry.
+        getGamesForSport(sport, olderFolder >= 0 ? olderFolder : leagueIndex,
+            function(extraGames) {
+                if (olderFolder >= 0) {
+                    rememberFinishedGames(extraGames, leagueIndex);
+                }
+                const merged = combineCategoryGames(extraGames, selected,
+                    category);
+                onLoad(merged.slice(0, getWatchGameLimit()));
+            }, function() {
+                // Preserve already verified/cached results on partial ESPN
+                // outages; the separate preload still signals network errors.
+                console.log('[DIVISION] Supplemental dates unavailable');
+                if (selected.length) {
+                    onLoad(selected.slice(0, getWatchGameLimit()));
+                } else {
+                    onError();
+                }
+            }, null, forceRefresh === true, true, offsets);
+    }, onError, forceRefresh);
+}
+
+
+// =========================================================
 // FAVORITE GAMES
 // =========================================================
 
-function getFavoriteGames(favorites, onLoad, onError, forceRefresh) {
+function getFavoriteGames(favorites, onLoad, onError, forceRefresh,
+                          fullSnapshot) {
     /*
      * An empty Favorites list is a valid empty state, not a network error.
      */
     if (favorites.length == 0) {
-        onLoad([]);
+        onLoad([], {updatedAtMs: Date.now(), partial: false});
         return;
     }
 
@@ -455,6 +959,23 @@ function getFavoriteGames(favorites, onLoad, onError, forceRefresh) {
     const loadedSports = [];
 
     let hasError = false;
+    let latestUpdate = 0;
+    const finishFavoriteLoad = () => {
+        if (favoriteGames.length > 0 || !hasError) {
+            // Existing Timeline results can still be updated from our
+            // persistent seven-day archive when ESPN's current feed moves on.
+            updateTimelinePins(archivedFinishedGames(
+                models.sports.FAVORITES, -1, favorites).concat(favoriteGames));
+            // Keep legacy Favorites complete; comms.js sorts mixed sports
+            // before applying the watch's 50/150-item transmission cap.
+            onLoad(favoriteGames, {
+                updatedAtMs: hasError ? 0 : latestUpdate,
+                partial: hasError
+            });
+        } else {
+            onError();
+        }
+    };
 
     Object.values(sportGroups).forEach(sportGroup => {
         const sport = sportGroup[0].sport;
@@ -469,19 +990,8 @@ function getFavoriteGames(favorites, onLoad, onError, forceRefresh) {
          * Older builds used the removed 14,000,000 offset.
          * Unified FIBA now uses 13,000,000.
          */
-        const teamIDs = rawTeamIDs.map(id => {
-            const parsedId = parseInt(id, 10);
-
-            if (
-                !isNaN(parsedId) &&
-                parsedId >= 14000000 &&
-                parsedId < 15000000
-            ) {
-                return String(parsedId - 1000000);
-            }
-
-            return id;
-        });
+        const teamIDs = rawTeamIDs.map(storage.normalizeFavoriteTeamID);
+        const selectedLeagueIndices = getFavoriteLeaguePlan(sport, teamIDs);
 
         /*
          * leagueIndex=null requests broad/current coverage.
@@ -492,7 +1002,7 @@ function getFavoriteGames(favorites, onLoad, onError, forceRefresh) {
         getGamesForSport(
             sport,
             null,
-            games => {
+            (games, info) => {
                 const filtered = games.filter(
                     game =>
                         teamIDs.includes(game.team1.id) ||
@@ -501,14 +1011,13 @@ function getFavoriteGames(favorites, onLoad, onError, forceRefresh) {
 
                 favoriteGames.push(...filtered);
                 loadedSports.push(sport);
+                if (info && info.partial) hasError = true;
+                if (info && info.updatedAtMs) {
+                    latestUpdate = Math.max(latestUpdate, info.updatedAtMs);
+                }
 
                 if (favoriteSports.every(s => loadedSports.includes(s))) {
-                    if (favoriteGames.length > 0 || !hasError) {
-                        updateTimelinePins(favoriteGames);
-                        onLoad(favoriteGames);
-                    } else {
-                        onError();
-                    }
+                    finishFavoriteLoad();
                 }
             },
             () => {
@@ -516,19 +1025,17 @@ function getFavoriteGames(favorites, onLoad, onError, forceRefresh) {
                 loadedSports.push(sport);
 
                 if (favoriteSports.every(s => loadedSports.includes(s))) {
-                    if (favoriteGames.length > 0) {
-                        updateTimelinePins(favoriteGames);
-                        onLoad(favoriteGames);
-                    } else {
-                        onError();
-                    }
+                    finishFavoriteLoad();
                 }
             },
             /*
              * Filter Favorites BEFORE applying the watch game cap.
              */
             teamIDs,
-            forceRefresh
+            forceRefresh,
+            fullSnapshot === true,
+            null,
+            selectedLeagueIndices
         );
     });
 }
@@ -659,6 +1166,9 @@ function getSummaryUrl(sport, leagueName, gameId) {
         sport == models.sports.MMA ||
         sport == models.sports.CRICKET
     ) {
+        // Game Info can be opened directly after a PebbleKit JS restart,
+        // without a prior getGame() call to restore the saved source URLs.
+        getFinishedArchive();
         const cachedUrl = gameScoreboardUrls[
             scoreboardCacheKey(sport, gameId)
         ];
@@ -1495,16 +2005,26 @@ function getGamesForSport(
     onLoad,
     onError,
     favoriteTeamIDs,
-    forceRefresh
+    forceRefresh,
+    fullSnapshot,
+    supplementalDays,
+    selectedLeagueIndices
 ) {
     const listCacheKey = getGameListCacheKey(
-        sport, leagueIndex, favoriteTeamIDs);
+        sport, leagueIndex, favoriteTeamIDs) +
+        (supplementalDays ? ':days:' + supplementalDays.join(',') : '') +
+        (selectedLeagueIndices ? ':leagues:' + selectedLeagueIndices.join(',') : '');
     if (!forceRefresh) {
-        const cachedGames = readGameListCache(listCacheKey);
-        if (cachedGames) {
-            console.log("[GAME LIST CACHE] Reused " + cachedGames.length +
+        const cachedEntry = readGameListCache(listCacheKey);
+        if (cachedEntry) {
+            console.log("[GAME LIST CACHE] Reused " + cachedEntry.games.length +
                 " games for " + listCacheKey);
-            onLoad(cachedGames);
+            onLoad(fullSnapshot ? cachedEntry.games :
+                cachedEntry.games.slice(0, getWatchGameLimit()), {
+                    updatedAtMs: cachedEntry.fetchedAtMs,
+                    cached: true,
+                    partial: false
+                });
             return;
         }
     }
@@ -1538,6 +2058,10 @@ function getGamesForSport(
     ) {
         endpoints = [endpoints[leagueIndex]];
         isPastReq = endpoints[0].isPast === true;
+    } else if (Array.isArray(selectedLeagueIndices) &&
+               selectedLeagueIndices.length > 0) {
+        endpoints = endpoints.filter((endpoint, index) =>
+            selectedLeagueIndices.includes(index) && !endpoint.isPast);
     } else {
         /*
          * Favorites/global requests should never fan out into historical
@@ -1561,6 +2085,112 @@ function getGamesForSport(
 
     let fetchTasks = [];
 
+    // ESPN numeric Cricket series rejected all eight YYYYMMDD-YYYYMMDD
+    // requests in the Emery log. Use exact dates advertised by each series
+    // instead, and only when the user explicitly opens Int'l Past.
+    const CRICKET_PAST_EXTRA_REQUEST_LIMIT = 16;
+    const cricketCalendarCandidates = isCricketInternationalPast
+        ? new Map() : null;
+    // Diagnostic metadata remains on the phone and is never sent to the watch.
+    const cricketPastRawStatuses = isCricketInternationalPast
+        ? new Map() : null;
+    let cricketCalendarPhaseQueued = false;
+    const cricketPastDayMin = isCricketInternationalPast ? new Date() : null;
+    const cricketPastDayMax = isCricketInternationalPast ? new Date() : null;
+    if (cricketPastDayMin) {
+        cricketPastDayMin.setDate(cricketPastDayMin.getDate() - 7);
+        cricketPastDayMax.setDate(cricketPastDayMax.getDate() - 1);
+    }
+    const cricketPastMinKey = cricketPastDayMin
+        ? formatLocalDateYYYYMMDD(cricketPastDayMin) : '';
+    const cricketPastMaxKey = cricketPastDayMax
+        ? formatLocalDateYYYYMMDD(cricketPastDayMax) : '';
+
+    function cricketCalendarDay(value) {
+        // Avoid timezone conversion: an ISO date from an Australian or NZ
+        // tour can shift a day when converted through the phone's locale.
+        const source = typeof value === 'string' ? value :
+            value && typeof value === 'object'
+                ? (value.startDate || value.date || value.value) : '';
+        if (typeof source !== 'string') return null;
+        const match = /^(\d{4})-?(\d{2})-?(\d{2})/.exec(source);
+        if (!match) return null;
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+        return match[1] + match[2] + match[3];
+    }
+
+    function collectCricketPastCalendar(task, data) {
+        if (!isCricketInternationalPast ||
+            !/\/cricket\/\d+$/.test(task.url) ||
+            (task.params || '').includes('dates=')) return;
+
+        const league = data && Array.isArray(data.leagues)
+            ? data.leagues[0] : null;
+        const calendar = league && Array.isArray(league.calendar)
+            ? league.calendar : [];
+        const eligible = league && league.calendarIsWhitelist !== false &&
+            (!league.calendarType || league.calendarType === 'day');
+        const dates = new Set();
+        if (eligible) {
+            calendar.forEach(entry => {
+                const date = cricketCalendarDay(entry);
+                if (date && date >= cricketPastMinKey &&
+                    date <= cricketPastMaxKey) dates.add(date);
+            });
+        }
+
+        if (dates.size > 0) {
+            cricketCalendarCandidates.set(task.url, {
+                url: task.url,
+                league: task.league,
+                dates: Array.from(dates).sort().reverse()
+            });
+        }
+        const sample = calendar.length ? String(
+            typeof calendar[0] === 'string' ? calendar[0] :
+                (calendar[0] && (calendar[0].startDate ||
+                    calendar[0].date || calendar[0].value)) || 'object'
+        ).slice(0, 32) : 'none';
+        console.log('[CRICKET CALENDAR] series=' +
+            task.url.substring(task.url.lastIndexOf('/') + 1) +
+            ' type=' + (league && league.calendarType || 'unknown') +
+            ' whitelist=' + Boolean(eligible) +
+            ' entries=' + calendar.length + ' matched=' + dates.size +
+            ' sample=' + sample);
+    }
+
+    function appendCricketPastCalendarTasks() {
+        // Round-robin by series, newest days first within each series.
+        // A busy domestic tournament cannot consume the entire global cap.
+        const series = Array.from(cricketCalendarCandidates.values())
+            .sort((a, b) => b.dates[0] > a.dates[0] ? 1 :
+                b.dates[0] < a.dates[0] ? -1 : 0);
+        let added = 0;
+        let round = 0;
+        while (added < CRICKET_PAST_EXTRA_REQUEST_LIMIT) {
+            let any = false;
+            series.forEach(entry => {
+                if (added >= CRICKET_PAST_EXTRA_REQUEST_LIMIT ||
+                    round >= entry.dates.length) return;
+                fetchTasks.push({
+                    url: entry.url,
+                    league: entry.league,
+                    params: 'dates=' + entry.dates[round]
+                });
+                added++;
+                any = true;
+            });
+            if (!any) break;
+            round++;
+        }
+        console.log('[CRICKET PAST CALENDAR] Series=' + series.length +
+            ' extra single-day requests=' + added +
+            '/' + CRICKET_PAST_EXTRA_REQUEST_LIMIT);
+        return added;
+    }
+
     endpoints.forEach(endpoint => {
         let urls = Array.isArray(endpoint.url)
             ? endpoint.url
@@ -1569,9 +2199,22 @@ function getGamesForSport(
         urls.forEach(baseUrl => {
             let baseParams = endpoint.params || "";
 
-            if (endpoint.isPast && isCricketInternationalPast) {
+            if (supplementalDays && !endpoint.isPast) {
+                // Only used by known working daily ESPN leagues. Query dates
+                // on demand for the chosen folder, not on every division open.
+                supplementalDays.forEach(dayOffset => {
+                    const day = new Date();
+                    day.setDate(day.getDate() + dayOffset);
+                    fetchTasks.push({
+                        url: baseUrl,
+                        league: endpoint.league,
+                        params: baseParams + (baseParams ? '&' : '') +
+                            'dates=' + formatLocalDateYYYYMMDD(day)
+                    });
+                });
+            } else if (endpoint.isPast && isCricketInternationalPast) {
                 /*
-                 * Skip the wasteful 8039/8040 x 13-day request set.
+                 * Skip the wasteful 8039/8040 multi-day request set.
                  *
                  * Dynamic series tasks are added after Cricket header
                  * discovery below.
@@ -1585,10 +2228,10 @@ function getGamesForSport(
                  * Use individual local dates rather than a YYYYMMDD-YYYYMMDD
                  * range because ESPN's range support is inconsistent.
                  *
-                 * Current owns roughly the newest 48 hours. Past owns
-                 * days 2 through 14.
+                 * Past checks days 1 through 7 and deduplicates the overlap
+                 * with Current, preventing gaps after early feed rollover.
                  */
-                for (let dayOffset = 2; dayOffset <= 14; dayOffset++) {
+                for (let dayOffset = 1; dayOffset <= 7; dayOffset++) {
                     let day = new Date();
                     day.setDate(day.getDate() - dayOffset);
 
@@ -1633,7 +2276,7 @@ function getGamesForSport(
         });
     });
 
-    function finishSuccess(games) {
+    function finishSuccess(games, cacheSnapshot) {
         if (hasLoaded) {
             return;
         }
@@ -1643,10 +2286,16 @@ function getGamesForSport(
             queueDeadlineTimer = null;
         }
         // Never store a partial or wholly unsuccessful network result.
-        if (!hasCriticalError && validScoreboardResponses > 0) {
-            saveGameListCache(listCacheKey, games);
-        }
-        onLoad(games);
+        const canCache = !hasCriticalError && validScoreboardResponses > 0;
+        const savedAtMs = canCache
+            ? saveGameListCache(listCacheKey, cacheSnapshot || games) : 0;
+        onLoad(games, {
+            // Zero means no fully successful snapshot is available; do not
+            // pretend a partial or failed ESPN load was refreshed just now.
+            updatedAtMs: savedAtMs,
+            cached: false,
+            partial: hasCriticalError
+        });
     }
 
     function finishError() {
@@ -1683,7 +2332,10 @@ function getGamesForSport(
             ? (isPastReq ? 55000 : 28000)
             : (leagueIndex == null ? 30000 : 0);
 
-        if (deadlineMs > 0 && fetchTasks.length > MAX_CONCURRENT) {
+        // Cricket Past may append up to 16 date tasks AFTER the initial
+        // queue drains, so protect it even when discovery finds <=4 series.
+        if (deadlineMs > 0 &&
+            (fetchTasks.length > MAX_CONCURRENT || isCricketInternationalPast)) {
 
             queueDeadlineTimer = setTimeout(function() {
                 if (hasLoaded) return;
@@ -1696,6 +2348,8 @@ function getGamesForSport(
                 );
 
                 hasCriticalError = true;
+                // A timed-out Phase 1 must never schedule another batch.
+                cricketCalendarPhaseQueued = true;
 
                 inFlight.forEach(cancel => cancel());
                 inFlight.clear();
@@ -1708,7 +2362,8 @@ function getGamesForSport(
         }
 
         function runNext() {
-            if (hasLoaded || taskIndex >= fetchTasks.length) {
+            if (hasLoaded || activeRequests >= MAX_CONCURRENT ||
+                taskIndex >= fetchTasks.length) {
                 return;
             }
 
@@ -1758,7 +2413,7 @@ function getGamesForSport(
                 } catch (e) {}
 
                 checkCompletion();
-                runNext();
+                pumpQueue();
             }, 10000);
 
             req.onload = function() {
@@ -1786,6 +2441,7 @@ function getGamesForSport(
                         let sportsData = JSON.parse(req.responseText);
 
                         if (sportsData && Array.isArray(sportsData.events)) {
+                            collectCricketPastCalendar(task, sportsData);
                             let allParsedEvents = [];
 
                             /*
@@ -1797,15 +2453,17 @@ function getGamesForSport(
                              * directly.
                              */
                             const processCompetition = (comp, event) => {
-                                let status =
+                                const statusType =
                                     comp.status && comp.status.type
-                                        ? comp.status.type.name
-                                        : "";
+                                        ? comp.status.type
+                                        : event.status && event.status.type
+                                            ? event.status.type : null;
 
-                                let shortDetail =
-                                    comp.status && comp.status.type
-                                        ? (comp.status.type.shortDetail || "")
-                                        : "";
+                                let status = statusType
+                                    ? statusType.name : "";
+
+                                let shortDetail = statusType
+                                    ? (statusType.shortDetail || "") : "";
 
                                 let p1 =
                                     comp.competitors &&
@@ -1859,10 +2517,21 @@ function getGamesForSport(
                                     return;
                                 }
 
+                                if (cricketPastRawStatuses) {
+                                    const id = String(comp.id || event.id);
+                                    cricketPastRawStatuses.set(id, {
+                                        competition: comp.status &&
+                                            comp.status.type,
+                                        event: event.status &&
+                                            event.status.type
+                                    });
+                                }
+
                                 allParsedEvents.push({
                                     id: comp.id || event.id,
                                     eventId: event.id,
                                     name: event.name,
+                                    status: event.status,
                                     competitions: [comp]
                                 });
                             };
@@ -1927,7 +2596,7 @@ function getGamesForSport(
                 activeRequests--;
 
                 checkCompletion();
-                runNext();
+                pumpQueue();
             };
 
             req.onerror = function() {
@@ -1943,24 +2612,23 @@ function getGamesForSport(
                 activeRequests--;
 
                 checkCompletion();
-                runNext();
+                pumpQueue();
             };
 
             req.send();
         }
 
-        /*
-         * Seed the queue with at most four requests.
-         *
-         * Each completion starts one more queued request.
-         */
-        for (
-            let i = 0;
-            i < MAX_CONCURRENT && i < fetchTasks.length;
-            i++
-        ) {
-            runNext();
+        function pumpQueue() {
+            // When calendar Phase 2 is appended after Phase 1 drains, all
+            // four slots are free. Refill them together instead of starting
+            // one serial request and waiting for it to finish.
+            while (!hasLoaded && activeRequests < MAX_CONCURRENT &&
+                   taskIndex < fetchTasks.length) {
+                runNext();
+            }
         }
+
+        pumpQueue();
     }
 
     // -----------------------------------------------------
@@ -1974,6 +2642,13 @@ function getGamesForSport(
 
         if (hasLoaded) {
             return;
+        }
+
+        if (isCricketInternationalPast && !cricketCalendarPhaseQueued) {
+            cricketCalendarPhaseQueued = true;
+            // Phase 2 uses the SAME four-slot queue and existing deadline.
+            // The last Phase 1 onload calls pumpQueue() after this return.
+            if (appendCricketPastCalendarTasks() > 0) return;
         }
 
         console.log(
@@ -2135,8 +2810,9 @@ function getGamesForSport(
                  * - IPL Past
                  * - MLC Past
                  *
-                 * Keep games from the previous 14 days while leaving
-                 * roughly the newest 48 hours to Current.
+                 * Keep games from the previous seven days and allow Past to
+                 * cover finals starting at least 12 hours ago. Current's
+                 * newer results are deduplicated by sport and event ID.
                  */
                 if (isPastReq) {
                     // A past date alone does not mean the match finished.
@@ -2145,8 +2821,8 @@ function getGamesForSport(
                         return false;
                     }
 
-                    const pastLowerBound = nowMs - 14 * DAY_MS;
-                    const pastUpperBound = nowMs - 2 * DAY_MS;
+                    const pastLowerBound = nowMs - 7 * DAY_MS;
+                    const pastUpperBound = nowMs - 12 * 60 * 60 * 1000;
 
                     return (
                         gameTime >= pastLowerBound &&
@@ -2165,63 +2841,47 @@ function getGamesForSport(
                     return true;
                 }
 
-                /*
-                 * CURRENT FOLDER LOOKBACK POLICY
-                 * ------------------------------
-                 *
-                 * Most sports:
-                 *     1 day
-                 *
-                 * Tennis:
-                 *     2 days
-                 *     (older matches have dedicated Past folders)
-                 *
-                 * Cricket:
-                 *     2 days generally, but allow seven days for Finals.
-                 *     A five-day Test can finish today despite a much older
-                 *     start timestamp. LIVE games always survive.
-                 *
-                 * MMA:
-                 *     2 days so yesterday's fight card stays visible
-                 *     without keeping older cards on screen all week.
-                 *
-                 * Rugby / AFL:
-                 *     7 days
-                 *     (weekly schedule and no Past folders)
-                 */
-                let lookbackDays = 1;
-
-                if (game.sport == models.sports.TENNIS) {
-                    lookbackDays = 2;
-                } else if (game.sport == models.sports.CRICKET) {
-                    lookbackDays = game.time === "Final" ? 7 : 2;
-                } else if (game.sport == models.sports.MMA) {
-                    lookbackDays = 2;
-                } else if (
-                    game.sport == models.sports.RUGBY ||
-                    game.sport == models.sports.AFL
-                ) {
-                    lookbackDays = 7;
+                // Consistent seven-day policy across every sport. Cricket
+                // Tests can last five days, so include a bounded extra start
+                // window for finals; their persistent archive then dates the
+                // confirmed final by first observation, not match kickoff.
+                if (game.time === 'Final') {
+                    return gameTime >= nowMs -
+                        (game.sport == models.sports.CRICKET ? 12 : 7) * DAY_MS &&
+                        gameTime <= nowMs;
                 }
-
-                const lowerBound = nowMs - lookbackDays * DAY_MS;
-
-                /*
-                 * Tennis receives a smaller forward window because ESPN can
-                 * expose very large future brackets. MMA events are less
-                 * frequent, so include cards announced up to 30 days ahead.
-                 */
-                const futureLookahead =
-                    game.sport == models.sports.TENNIS
-                        ? 7 * DAY_MS
-                        : game.sport == models.sports.MMA
-                            ? 30 * DAY_MS
-                            : 14 * DAY_MS;
-
-                const upperBound = nowMs + futureLookahead;
-
-                return gameTime >= lowerBound && gameTime <= upperBound;
+                if (gameTime > nowMs + 7 * DAY_MS) return false;
+                // Slight grace for ESPN's delayed live-status transitions.
+                return gameTime >= nowMs - 30 * 60 * 1000;
             });
+
+            if (isCricketInternationalPast) {
+                const historical = uniqueGames.filter(game => {
+                    const start = gameStartMs(game);
+                    return Number.isFinite(start) &&
+                        start >= nowMs - 12 * DAY_MS &&
+                        start < nowMs - 12 * 60 * 60 * 1000;
+                });
+                const formatRawStatus = type => type
+                    ? String(type.name || 'unknown') + '/' +
+                        String(type.state || '-') + '/' +
+                        (type.completed === true ? 'done' : 'notdone')
+                    : 'missing';
+                const samples = historical.slice(0, 3).map(game => {
+                    const raw = cricketPastRawStatuses.get(String(game.id));
+                    return game.startTime.toISOString().slice(0, 10) +
+                        ' comp=' + formatRawStatus(raw && raw.competition) +
+                        ' event=' + formatRawStatus(raw && raw.event) +
+                        ' parsed=' + String(game.time || '?') +
+                        ' details=' + String(game.details || '?');
+                }).join(' | ');
+                console.log('[CRICKET PAST STATUS] unique=' +
+                    uniqueGames.length + ' historical=' + historical.length +
+                    ' finals=' + historical.filter(game =>
+                        game.time === 'Final').length +
+                    ' accepted=' + filteredGames.length +
+                    ' sample=' + (samples || 'none'));
+            }
 
             // A 200 response can contain only historical/out-of-window games.
             // Log examples so we can distinguish an ESPN coverage gap from a
@@ -2258,32 +2918,15 @@ function getGamesForSport(
                 );
             }
 
-            /*
-             * WATCH-SPECIFIC GAME CAPS
-             */
-            let maxGames = MAX_GAMES_DEFAULT;
+            // Record every confirmed final *before* capping the watch list.
+            // This is local phone storage, independent of the RAM snapshot.
+            rememberFinishedGames(filteredGames, leagueIndex);
 
-            if (
-                typeof Pebble !== 'undefined' &&
-                typeof Pebble.getActiveWatchInfo === 'function'
-            ) {
-                let watchInfo = Pebble.getActiveWatchInfo();
-
-                if (watchInfo) {
-                    const platform = String(
-                        watchInfo.platform || ""
-                    ).toLowerCase();
-
-                    if (
-                        platform === "emery" ||
-                        platform === "gabbro"
-                    ) {
-                        maxGames = MAX_GAMES_HIGH_MEMORY;
-                    }
-                }
-            }
-
-            if (filteredGames.length > maxGames) {
+            // Cache at most 150 games *per category* before applying the
+            // watch cap. This is essential on crowded college weekends.
+            const cacheSnapshot = boundedLeagueSnapshot(filteredGames);
+            const maxGames = getWatchGameLimit();
+            if (!fullSnapshot && filteredGames.length > maxGames) {
                 console.log(
                     "Capping payload at " + maxGames + " games."
                 );
@@ -2308,7 +2951,8 @@ function getGamesForSport(
                 " games."
             );
 
-            finishSuccess(filteredGames);
+            finishSuccess(fullSnapshot ? cacheSnapshot : filteredGames,
+                cacheSnapshot);
 
         } else if (hasCriticalError && validScoreboardResponses === 0) {
             finishError();
@@ -2339,7 +2983,7 @@ function getGamesForSport(
      * A cached series is queried ONCE, not once per historical day.
      *
      * limit=100 encourages the series scoreboard to expose a larger nearby
-     * schedule/result set. The local 2-14-day filter then chooses Past games.
+     * schedule/result set. The local 2-7-day filter then chooses Past games.
      */
     function addCachedCricketSeriesTasks(forPastFolder) {
         if (sport != models.sports.CRICKET) {
@@ -2400,7 +3044,10 @@ function getGamesForSport(
      *     index 1 = Int'l Past
      */
     let allowDiscovery =
-        leagueIndex == null ||
+        (leagueIndex == null &&
+         (!Array.isArray(selectedLeagueIndices) ||
+          (sport == models.sports.CRICKET &&
+           selectedLeagueIndices.includes(0)))) ||
         (
             sport == models.sports.CRICKET &&
             (leagueIndex == 0 || leagueIndex == 1)
@@ -2629,9 +3276,6 @@ function getGamesForSport(
 
                                         if (isCricketInternationalPast) {
                                             currentParams = "limit=100";
-                                        } else if (fetchTasks.length > 0) {
-                                            currentParams =
-                                                fetchTasks[0].params || "";
                                         }
 
                                         fetchTasks.push({
@@ -2742,6 +3386,9 @@ function getGame(id, sport, onLoad, onError) {
      */
     const gameKey = String(id);
     const cacheKey = scoreboardCacheKey(sport, id);
+    // Populate persistent URLs for finished games before choosing a route.
+    const archived = getFinishedArchive().find(game =>
+        game.sport == sport && String(game.id) === gameKey);
     const cachedUrl = gameScoreboardUrls[cacheKey];
 
     if (cachedUrl) {
@@ -2825,6 +3472,13 @@ function getGame(id, sport, onLoad, onError) {
                             finished = true;
                             clearTimeout(watchdog);
                             invalidateGameListCacheForSport(sport);
+                            if (categoryForGame(game) === GAME_CATEGORY_FINISHED) {
+                                rememberFinishedGames([game], null);
+                                if (isGameStillFavorited(game,
+                                    storage.storedFavorites())) {
+                                    updateTimelinePins([game]);
+                                }
+                            }
                             onLoad(game);
                             return;
                         }
@@ -2844,19 +3498,46 @@ function getGame(id, sport, onLoad, onError) {
         return;
     }
 
+    // For legacy archived entries that lack a URL, try their originating
+    // league first. An all-sport fallback can involve dozens of endpoints.
+    const knownLeagueIndex = archived &&
+        Number.isInteger(archived._sourceLeagueIndex)
+            ? archived._sourceLeagueIndex
+            : archived && getEndpointsForSport(sport).findIndex(endpoint =>
+                endpoint.league === archived.league);
+    const targetedIndex = knownLeagueIndex >= 0 ? knownLeagueIndex : null;
+
     // Saved or non-numeric IDs may not have an in-session URL cache.
     getGamesForSport(
         sport,
-        null,
+        targetedIndex,
         games => {
             let foundGame = games.find(
                 game => game.id == id || game.eventId == id
             );
 
             if (foundGame == undefined) {
-                onError();
+                // The game may have moved into a different series or league.
+                // Preserve the broader fallback only after the focused one.
+                if (targetedIndex !== null) {
+                    getGamesForSport(sport, null, allGames => {
+                        const match = allGames.find(game =>
+                            game.id == id || game.eventId == id);
+                        if (match) onLoad(match);
+                        else onError();
+                    }, onError, null, true);
+                } else {
+                    onError();
+                }
             } else {
                 invalidateGameListCacheForSport(sport);
+                if (categoryForGame(foundGame) === GAME_CATEGORY_FINISHED) {
+                    rememberFinishedGames([foundGame], null);
+                    if (isGameStillFavorited(foundGame,
+                        storage.storedFavorites())) {
+                        updateTimelinePins([foundGame]);
+                    }
+                }
                 onLoad(foundGame);
             }
         },
@@ -2884,12 +3565,14 @@ function parseEvent(sport, league, event, sourceUrl) {
     const competitors = competition.competitors || [];
     const date = new Date(competition.date);
 
-    const status = competition.status || {
-        type: {
-            name: "STATUS_SCHEDULED",
-            shortDetail: ""
-        }
-    };
+    const status = (competition.status && competition.status.type
+        ? competition.status
+        : event.status && event.status.type ? event.status : null) || {
+            type: {
+                name: "STATUS_SCHEDULED",
+                shortDetail: ""
+            }
+        };
 
     const statusType = status.type || {
         name: "STATUS_SCHEDULED",
@@ -2933,6 +3616,13 @@ function parseEvent(sport, league, event, sourceUrl) {
         ) {
             return ["Canceled", "TBA"];
         }
+
+        if (type === "STATUS_ABANDONED") return ["Abandoned", "TBA"];
+        if (type === "STATUS_NO_CONTEST") return ["No Contest", "TBA"];
+        if (type === "STATUS_FORFEIT" && statusType.completed !== true) {
+            return ["Forfeit", "TBA"];
+        }
+        if (type === "STATUS_DELAYED") return ["Delayed", "TBA"];
 
         // ESPN also uses completed statuses such as STATUS_FINAL_AET (after
         // extra time) and STATUS_FINAL_PEN (penalties). Without recognizing
@@ -2999,28 +3689,30 @@ function parseEvent(sport, league, event, sourceUrl) {
         }
 
         // ---------------------------------------------
-        // LIVE / IN PROGRESS
+        // OTHER ESPN STATES
         // ---------------------------------------------
-
-        return [
-            "LIVE",
-            shortDetail
-                ? shortDetail.replace("- ", "")
-                : "LIVE"
-        ];
-    })(statusType.name || "STATUS_SCHEDULED");
-
-    /*
-     * ESPN occasionally reports midnight as a placeholder.
-     */
-    if (
-        time === "0:00 AM" ||
-        time === "0:00am" ||
-        time === "12:00 AM" ||
-        time === "12:00am"
-    ) {
-        time = "TBA";
-    }
+        // The state field is more stable than the large set of ESPN status
+        // names. A new/unknown terminal status must not remain LIVE forever.
+        const state = String(statusType.state || '').toLowerCase();
+        if (state === 'post') {
+            return [validDate ? utils.dateToScheduleDate(date) : 'Final',
+                'Final'];
+        }
+        if (state === 'pre') {
+            return validDate
+                ? [utils.dateToScheduleDate(date), utils.dateToScheduleTime(date)]
+                : ['Scheduled', 'TBA'];
+        }
+        const knownLive = state === 'in' ||
+            type === 'STATUS_IN_PROGRESS' ||
+            type === 'STATUS_HALFTIME' ||
+            type === 'STATUS_END_PERIOD' ||
+            type === 'STATUS_OVERTIME' ||
+            type === 'STATUS_INTERMISSION';
+        return knownLive
+            ? ['LIVE', shortDetail ? shortDetail.replace('- ', '') : 'LIVE']
+            : ['Status Pending', shortDetail || 'TBA'];
+    })(statusType.name || (statusType.state ? "" : "STATUS_SCHEDULED"));
 
     const id = event.id || "0";
     const eventId = event.eventId || id;
@@ -3188,7 +3880,8 @@ function parseEvent(sport, league, event, sourceUrl) {
      * Keep all dynamic Cricket teams inside the International namespace so
      * favorites remain stable.
      */
-    let offset = LEAGUE_OFFSETS[league];
+    let offset = Object.prototype.hasOwnProperty.call(
+        LEAGUE_OFFSETS, league) ? LEAGUE_OFFSETS[league] : undefined;
 
     if (offset === undefined && sport == models.sports.CRICKET) {
         offset = LEAGUE_OFFSETS["International"];
@@ -3435,11 +4128,7 @@ function stopTimelineSync() {
 }
 
 function canonicalTimelineTeamID(id) {
-    const value = String(id);
-    const number = Number(value);
-    return /^\d+$/.test(value) &&
-        number >= 14000000 && number < 15000000
-        ? String(number - 1000000) : value;
+    return storage.normalizeFavoriteTeamID(id);
 }
 
 function isGameStillFavorited(game, favorites) {
@@ -3536,12 +4225,16 @@ function updateTimelinePins(games) {
     const syncGen = s_timeline_sync_gen;
 
     const now = new Date();
-    const future72h = new Date(
-        now.getTime() + 72 * 60 * 60 * 1000
-    );
+    // Pebble's visible upcoming Timeline is today plus two calendar days.
+    // Use local midnight, not a sliding 72-hour window that reaches into
+    // a fourth calendar day when the user opens the app in the afternoon.
+    const endOfThirdDay = new Date(now);
+    endOfThirdDay.setHours(0, 0, 0, 0);
+    endOfThirdDay.setDate(endOfThirdDay.getDate() + 3);
     const past12h = new Date(
         now.getTime() - 12 * 60 * 60 * 1000
     );
+    const past7d = new Date(now.getTime() - GAME_WINDOW_MS);
 
     let pushedPins = readTimelineCache(TIMELINE_PIN_CACHE_KEY);
     let pinTeams = readTimelineCache(TIMELINE_TEAMS_CACHE_KEY);
@@ -3549,19 +4242,23 @@ function updateTimelinePins(games) {
 
     let pinsToPush = [];
 
-    games.forEach(game => {
+    const uniquePinGames = new Map();
+    games.forEach(game => uniquePinGames.set(
+        String(game.sport) + ':' + String(game.id), game));
+    Array.from(uniquePinGames.values()).forEach(game => {
         // Discard a late response from a request made before unfavoriting.
         if (!isGameStillFavorited(game, currentFavorites)) return;
         if (
             game.startTime &&
             !isNaN(game.startTime.getTime())
         ) {
-            if (
-                game.startTime > past12h &&
-                game.startTime < future72h
-            ) {
-                const pinId =
-                    "game-" + game.sport + "-" + game.id;
+            const pinId = "game-" + game.sport + "-" + game.id;
+            const isFinal = categoryForGame(game) === GAME_CATEGORY_FINISHED;
+            const insideUpcoming = game.startTime > past12h &&
+                game.startTime < endOfThirdDay;
+            const updateExistingResult = isFinal && pushedPins[pinId] &&
+                game.startTime >= past7d && game.startTime <= now;
+            if (insideUpcoming || updateExistingResult) {
 
                 pinTeams[pinId] = [
                     String(game.team1.id), String(game.team2.id)
@@ -3570,19 +4267,40 @@ function updateTimelinePins(games) {
                 const localTimeISO =
                     game.startTime.toISOString();
 
-                if (pushedPins[pinId] === localTimeISO) {
+                const stateFingerprint = isFinal
+                    ? localTimeISO + '|final|' + String(game.score1) +
+                        ':' + String(game.score2) + '|' +
+                        String(game.broadcast || '')
+                    : localTimeISO + '|' + String(game.details || '') + '|' +
+                        String(game.time || '') + '|' +
+                        String(game.broadcast || '');
+                if (pushedPins[pinId] === stateFingerprint) {
                     return;
                 }
 
-                let bodyText =
-                    "Starts at: " +
-                    game.time +
-                    " (" +
-                    game.details +
-                    ")";
-
-                if (game.broadcast) {
-                    bodyText += "\nWatch on: " + game.broadcast;
+                const statusLabel = String(game.details || '');
+                const upperStatus = statusLabel.toUpperCase();
+                const isSpecialStatus = [
+                    'POSTPONED', 'CANCELED', 'ABANDONED',
+                    'NO CONTEST', 'FORFEIT', 'DELAYED', 'STATUS PENDING'
+                ].includes(upperStatus);
+                let bodyText;
+                if (isFinal) {
+                    bodyText = 'Final score: ' + game.team1.name + ' ' +
+                        String(game.score1 || '-') + ' - ' +
+                        String(game.score2 || '-') + ' ' + game.team2.name +
+                        '\nOpen All Sports Scores > Favorites > Finished ' +
+                        'Games > Game Info for the game breakdown.';
+                } else {
+                    bodyText = upperStatus === 'LIVE'
+                        ? 'Game in progress: ' + String(game.time || 'LIVE')
+                        : isSpecialStatus
+                            ? 'Game status: ' + statusLabel
+                            : 'Starts at: ' + game.time +
+                                ' (' + game.details + ')';
+                    if (game.broadcast) {
+                        bodyText += '\nWatch on: ' + game.broadcast;
+                    }
                 }
 
                 var pin = {
@@ -3595,7 +4313,14 @@ function updateTimelinePins(games) {
                             game.team1.name +
                             " vs " +
                             game.team2.name,
-                        "subtitle": "Get ready for the game!",
+                        "subtitle": isFinal
+                            ? 'Final: ' + String(game.score1 || '-') +
+                              ' - ' + String(game.score2 || '-')
+                            : upperStatus === 'LIVE'
+                                ? 'Game in progress'
+                                : isSpecialStatus
+                                    ? statusLabel
+                                    : 'Get ready for the game!',
                         "body": bodyText,
                         "tinyIcon": getTimelineIcon(game.sport),
                         "largeIcon": getTimelineIcon(game.sport)
@@ -3604,17 +4329,21 @@ function updateTimelinePins(games) {
 
                 pinsToPush.push({
                     pin: pin,
-                    iso: localTimeISO
+                    iso: stateFingerprint
                 });
             }
         }
     });
 
-    // Existing pins also need team metadata, even when their times have not
-    // changed and no new insert is required.
-    saveTimelineCache(TIMELINE_TEAMS_CACHE_KEY, pinTeams);
-
     if (pinsToPush.length === 0) {
+        // Do not record new Timeline state after a denied permission check.
+        // Existing pins still need team metadata on an unchanged snapshot.
+        queryTimelinePermission(function(state) {
+            if (syncGen === s_timeline_sync_gen &&
+                state !== 'denied' && state !== 'prompt') {
+                saveTimelineCache(TIMELINE_TEAMS_CACHE_KEY, pinTeams);
+            }
+        });
         return;
     }
 
@@ -3638,6 +4367,10 @@ function updateTimelinePins(games) {
             insertUserPin(pinsToPush[0].pin);
             return;
         }
+
+        // Permission is granted (or the older Timeline API has no permission
+        // query). Store participant IDs only after the permission gate.
+        saveTimelineCache(TIMELINE_TEAMS_CACHE_KEY, pinTeams);
 
         let index = 0;
 
@@ -3764,5 +4497,7 @@ Pebble.addEventListener('appmessage', function(e) {
 // =========================================================
 
 module.exports.getGames = getGames;
+module.exports.getDivisionSnapshot = getDivisionSnapshot;
+module.exports.getDivisionGames = getDivisionGames;
 module.exports.getGame = getGame;
 module.exports.removeTimelinePinsForUnfavorite = removeTimelinePinsForUnfavorite;

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "comms.h"
 #include "games-handler.h"
@@ -349,6 +350,7 @@ static void breakdown_timeout_callback(void *data) {
 void handle_request_games(
     Sport sport,
     int league_index,
+    GameCategory category,
     GameListSuccessCallback on_success,
     GameListErrorCallback on_error,
     bool force_refresh
@@ -379,10 +381,14 @@ void handle_request_games(
     Tuplet force_tuple =
         TupletInteger(MESSAGE_KEY_FORCE_REFRESH, force_refresh ? 1 : 0);
 
+    Tuplet category_tuple =
+        TupletInteger(MESSAGE_KEY_GAME_CATEGORY, category);
+
     if (dict_write_tuplet(out_iter, &sport_tuple) != DICT_OK ||
         dict_write_tuplet(out_iter, &request_tuple) != DICT_OK ||
         dict_write_tuplet(out_iter, &league_tuple) != DICT_OK ||
-        dict_write_tuplet(out_iter, &force_tuple) != DICT_OK) {
+        dict_write_tuplet(out_iter, &force_tuple) != DICT_OK ||
+        dict_write_tuplet(out_iter, &category_tuple) != DICT_OK) {
 
         if (on_error) on_error(ConnectionError);
         return;
@@ -420,9 +426,17 @@ void handle_request_games(
         sport == SportTennis &&
         (league_index == 1 || league_index == 3);
 
-    if (cricket_past || tennis_past) {
+    if ((sport == Favorites && category == GameCategoryFinished) ||
+        cricket_past || tennis_past ||
+        (category == GameCategoryFinished &&
+         (sport == SportCricket || sport == SportTennis))) {
         initial_timeout = GAME_LIST_PAST_TIMEOUT_MS;
-    } else if (sport == SportCricket || sport == Favorites) {
+    } else if (sport == SportCricket || sport == Favorites ||
+               category == GameCategoryFinished ||
+               category == GameCategoryUpcoming) {
+        // The selected category may perform up to seven additional dated
+        // phone requests after the division preload. Keep the watch alive
+        // while the bounded PKJS queue completes.
         initial_timeout = GAME_LIST_DISCOVERY_TIMEOUT_MS;
     }
 
@@ -766,7 +780,7 @@ void handle_games_recieved(DictionaryIterator *iter) {
     }
 
     // Retain your existing initialization marker.
-    if ((int)data == 4) {
+    if (data == GamesListInitArray) {
         int total_games = get_dict_int_safe(
             iter,
             MESSAGE_KEY_SEND_GAME_ID,
@@ -817,6 +831,9 @@ void handle_games_recieved(DictionaryIterator *iter) {
 
     memset(new_game, 0, sizeof(Game));
     game_set(new_game, iter);
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    new_game->received_at = time(NULL);
+#endif
     games_count++;
 
     if ((games_count % 10) == 0 || data == GamesListLastItem) {
@@ -876,12 +893,17 @@ void handle_game_update_recieved(DictionaryIterator *iter) {
     );
 
     for (int i = 0; i < games_count; i++) {
-        if (s_games[i].id == game_id) {
+        if (s_games[i].id == game_id &&
+            s_games[i].sport == get_dict_int_safe(
+                iter, MESSAGE_KEY_SEND_GAME_SPORT, -1)) {
 
             // The Game address remains stable.
             // Its strings are replaced synchronously.
             clear_game(&s_games[i]);
             game_set(&s_games[i], iter);
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+            s_games[i].received_at = time(NULL);
+#endif
 
             finish_update(GameUpdated);
             return;
