@@ -189,6 +189,13 @@
                     "type": "bitmap"
                 },
                 {
+                    "file": "images/Settings-16.png",
+                    "name": "SETTINGS_16",
+                    "storageFormat": "pbi",
+                    "targetPlatforms": null,
+                    "type": "bitmap"
+                },
+                {
                     "file": "images/Star-16.png",
                     "name": "STAR_16",
                     "storageFormat": "pbi",
@@ -293,5 +300,5 @@
             "watchface": false
         }
     },
-    "version": "11.0.0"
+    "version": "11.5.0"
 }

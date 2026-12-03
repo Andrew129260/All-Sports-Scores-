@@ -4,9 +4,12 @@
 #include "data/comms.h"
 #include "data/prefs-handler.h"
 #include "image-cache.h"
+#include "data/app-options.h"
+#include "ui/screens/settings-menu.h"
 
 static void init() {
     load_settings();
+    app_options_load();
     setup_comms();
     
     // Boot the global cache before any menus open!
@@ -21,6 +24,8 @@ static void init() {
 }
 
 static void deinit() {
+    app_options_release_light();
+    hide_settings_menu();
     destroy_comms();
     hide_game_category_menu();
     hide_sports_menu();

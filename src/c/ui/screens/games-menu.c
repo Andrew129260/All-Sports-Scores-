@@ -1,9 +1,12 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "pebble.h"
 #include "../../image-cache.h"
 #include "games-menu.h"
+#include "../../data/app-options.h"
+#include "../../data/display-time.h"
 #include "../layers/progress-layer.h"
 #include "../layers/error-layer.h"
 #include "../layers/header.h"
@@ -23,6 +26,10 @@ static ErrorLayer *s_error_layer;
 // Native text layers for Favorites empty state and Network/Bluetooth errors
 static TextLayer *s_empty_title_layer;
 static TextLayer *s_empty_sub_layer;
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+static Layer *s_empty_star_layer;
+static GPath *s_empty_star_path;
+#endif
 
 static int game_count;
 static Game *games;
@@ -267,11 +274,139 @@ static void create_native_status_screen(
 }
 
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+// A larger version of the score screen's star, with no extra bitmap resource.
+static const GPoint s_empty_star_points[] = {
+    {0, -16}, {4, -4}, {16, -4}, {6, 4}, {10, 16},
+    {0, 8}, {-10, 16}, {-6, 4}, {-16, -4}, {-4, -4}
+};
+static const GPathInfo s_empty_star_info = {
+    .num_points = 10,
+    .points = (GPoint *)s_empty_star_points
+};
+
+static void empty_star_draw(Layer *layer, GContext *ctx) {
+    if (!s_empty_star_path) return;
+    GRect bounds = layer_get_bounds(layer);
+    gpath_move_to(s_empty_star_path, GPoint(bounds.size.w / 2, bounds.size.h / 2));
+    graphics_context_set_fill_color(ctx, GColorChromeYellow);
+    gpath_draw_filled(ctx, s_empty_star_path);
+    graphics_context_set_stroke_color(ctx, GColorBlack);
+    graphics_context_set_stroke_width(ctx, 1);
+    gpath_draw_outline(ctx, s_empty_star_path);
+}
+
+// Keep the whole block in a safe central rectangle on Gabbro. Measure
+// wrapped text before allocating layers; never change the shared error UI.
+static bool create_large_empty_favorites(Layer *window_layer) {
+    const char *title = "No Favorites";
+    const char *body = "Open a game\nand tap the star\nto follow a team.";
+    GRect bounds = layer_get_bounds(window_layer);
+    int top, bottom, width;
+#if defined(PBL_PLATFORM_GABBRO)
+    top = 44;
+    if (top < STATUS_BAR_LAYER_HEIGHT + 4) top = STATUS_BAR_LAYER_HEIGHT + 4;
+    bottom = bounds.size.h - 44;
+    width = bounds.size.w - 92; // safe chord throughout y=44..216 at 260x260
+#else
+    top = (s_header ? layer_get_bounds((Layer *)s_header).size.h
+                    : STATUS_BAR_LAYER_HEIGHT) + 4;
+    bottom = bounds.size.h - 8;
+    width = bounds.size.w - 16;
+#endif
+    if (width <= 0 || bottom <= top) return false;
+
+    const int star_h = 36;
+    const int gap = 4;
+    const char *title_keys[] = {FONT_KEY_GOTHIC_28_BOLD, FONT_KEY_GOTHIC_24_BOLD};
+    const char *body_keys[] = {FONT_KEY_GOTHIC_24, FONT_KEY_GOTHIC_18_BOLD};
+    GFont title_font = NULL, body_font = NULL;
+    int title_h = 0, body_h = 0, total_h = 0;
+    for (int t = 0; t < 2 && !body_font; ++t) {
+        GFont tf = fonts_get_system_font(title_keys[t]);
+        GSize ts = graphics_text_layout_get_content_size(title, tf,
+            GRect(0, 0, 512, 64), GTextOverflowModeWordWrap, GTextAlignmentLeft);
+        if (ts.w + 4 > width) continue;
+        for (int b = 0; b < 2; ++b) {
+            GFont bf = fonts_get_system_font(body_keys[b]);
+            GSize bs = graphics_text_layout_get_content_size(body, bf,
+                GRect(0, 0, width, 200), GTextOverflowModeWordWrap, GTextAlignmentCenter);
+            int th = ts.h + 6;
+            int bh = bs.h + 6;
+            int height = th + gap + star_h + gap + bh;
+            if (ts.h > 0 && bs.h > 0 && height <= bottom - top) {
+                title_font = tf;
+                body_font = bf;
+                title_h = th;
+                body_h = bh;
+                total_h = height;
+                break;
+            }
+        }
+    }
+    if (!body_font) return false;
+
+    int x = (bounds.size.w - width) / 2;
+    int y = top + (bottom - top - total_h) / 2;
+    GRect title_frame = GRect(x, y, width, title_h);
+    GRect star_frame = GRect(x, y + title_h + gap, width, star_h);
+    GRect body_frame = GRect(x, y + title_h + gap + star_h + gap, width, body_h);
+    TextLayer *title_layer = text_layer_create(title_frame);
+    TextLayer *body_layer = text_layer_create(body_frame);
+    Layer *star_layer = layer_create(star_frame);
+    GPath *star_path = gpath_create(&s_empty_star_info);
+    if (!title_layer || !body_layer || !star_layer || !star_path) {
+        if (title_layer) text_layer_destroy(title_layer);
+        if (body_layer) text_layer_destroy(body_layer);
+        if (star_layer) layer_destroy(star_layer);
+        if (star_path) gpath_destroy(star_path);
+        return false;
+    }
+
+    text_layer_set_font(title_layer, title_font);
+    text_layer_set_text_alignment(title_layer, GTextAlignmentCenter);
+    text_layer_set_background_color(title_layer, GColorClear);
+    text_layer_set_text_color(title_layer, GColorBlack);
+    text_layer_set_text(title_layer, title);
+    text_layer_set_font(body_layer, body_font);
+    text_layer_set_text_alignment(body_layer, GTextAlignmentCenter);
+    text_layer_set_overflow_mode(body_layer, GTextOverflowModeWordWrap);
+    text_layer_set_background_color(body_layer, GColorClear);
+    text_layer_set_text_color(body_layer, GColorBlack);
+    text_layer_set_text(body_layer, body);
+
+    s_empty_title_layer = title_layer;
+    s_empty_sub_layer = body_layer;
+    s_empty_star_layer = star_layer;
+    s_empty_star_path = star_path;
+    layer_set_update_proc(star_layer, empty_star_draw);
+    layer_add_child(window_layer, text_layer_get_layer(title_layer));
+    layer_add_child(window_layer, star_layer);
+    layer_add_child(window_layer, text_layer_get_layer(body_layer));
+#if defined(PBL_PLATFORM_GABBRO)
+    // TextLayer must be attached before enabling screen-aware flow.
+    text_layer_enable_screen_text_flow_and_paging(body_layer, 4);
+#endif
+    return true;
+}
+#endif
+
 // =========================================================
 // TEMPORARY UI CLEANUP
 // =========================================================
 
 static void clear_temporary_ui(void) {
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (s_empty_star_layer) {
+        layer_remove_from_parent(s_empty_star_layer);
+        layer_destroy(s_empty_star_layer);
+        s_empty_star_layer = NULL;
+    }
+    if (s_empty_star_path) {
+        gpath_destroy(s_empty_star_path);
+        s_empty_star_path = NULL;
+    }
+#endif
     if (s_error_layer) {
         layer_remove_from_parent((Layer *)s_error_layer);
         error_layer_destroy(s_error_layer);
@@ -392,17 +527,23 @@ static void on_games_error(AppError error) {
         create_native_status_screen(window_layer, empty_title,
             "No matching favorite games in this time window", 70);
     } else if (error == NoGames && s_sport == Favorites) {
-        // Legacy all-Favorites empty-state instructions
-        create_native_status_screen(
-            window_layer,
-            "No Favorites",
-            #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
-            "Add teams by tapping the star to follow and see active games",
-            #else
-            "Add teams to see active games",
-            #endif
-            64
-        );
+        // Larger touch-model instructions; retain the existing fallback.
+        bool handled = false;
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+        handled = create_large_empty_favorites(window_layer);
+#endif
+        if (!handled) {
+            create_native_status_screen(
+                window_layer,
+                "No Favorites",
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+                "Add teams by tapping the star to follow and see active games",
+#else
+                "Add teams to see active games",
+#endif
+                64
+            );
+        }
     } else if (error == NoGames) {
         // Standard league "No Games" screen via ErrorLayer
         GRect error_layer_bounds = GRect(
@@ -594,6 +735,7 @@ static uint16_t menu_get_num_rows_callback(MenuLayer *menu_layer, uint16_t secti
 }
 
 static int16_t menu_get_row_height_callback(MenuLayer *menu_layer, MenuIndex *cell_index, void *callback_context) {
+    if (app_large_text()) return PBL_IF_ROUND_ELSE(92, 88);
     return PBL_IF_ROUND_ELSE(66, 58);
 }
 
@@ -660,7 +802,146 @@ static void menu_draw_header_callback(GContext *ctx, const Layer *cell_layer, ui
 // GAME CELL DRAWING
 // =========================================================
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+static bool can_draw_horizontal_upcoming(const Game *game) {
+    if (s_category != GameCategoryUpcoming || !game) return false;
+    if (!game->team1.name || !game->team1.name[0] || !game->team2.name || !game->team2.name[0]) return false;
+    if ((game->team1.score && game->team1.score[0]) || (game->team2.score && game->team2.score[0])) return false;
+    if (game->possession != None || display_text_equal(game->details,"LIVE") || display_text_equal(game->time,"LIVE")) return false;
+    const char *time = game->time ? game->time : "";
+    const char *details = game->details ? game->details : "";
+    return !game->team1.winner && !game->team2.winner &&
+           !display_text_equal(time,"Final") && !display_text_equal(time,"FT") &&
+           !display_text_equal(details,"Final") && !display_text_equal(details,"FT") &&
+           strncmp(time,"Final/",6)!=0 && strncmp(time,"Final ",6)!=0 &&
+           strncmp(details,"Final/",6)!=0 && strncmp(details,"Final ",6)!=0;
+}
+static int row_text_width(const char *text, GFont font) {
+    if (!text || !text[0]) return 0;
+    return graphics_text_layout_get_content_size(text,font,GRect(0,0,2048,60),GTextOverflowModeTrailingEllipsis,GTextAlignmentLeft).w + 2;
+}
+// Each line allocates the measured score/time width, leaving the rest for
+// the team/date. Keep a gap for the possession indicator in stacked rows.
+static bool choose_pair(const char *a,const char *b,int width,int gap,
+                        const char *const *left_keys,const char *const *right_keys,int count,
+                        GFont *left,GFont *right,int *right_width,int *left_width) {
+    for(int i=0;i<count;++i) {
+        *left=fonts_get_system_font(left_keys[i]); *right=fonts_get_system_font(right_keys[i]);
+        *right_width=row_text_width(b,*right);
+        *left_width=width-*right_width-gap;
+        if(row_text_width(a,*left)<=*left_width) return true;
+    }
+    return false;
+}
+static void draw_pair(GContext *ctx,const char *a,const char *b,GFont left,GFont right,
+                      int pad,int width,int y,int h,int left_w,int right_w) {
+    if(a[0] && left_w>0) graphics_draw_text(ctx,a,left,GRect(pad,y,left_w,h),GTextOverflowModeTrailingEllipsis,GTextAlignmentLeft,NULL);
+    if(b[0] && right_w>0) graphics_draw_text(ctx,b,right,GRect(pad+width-right_w,y,right_w,h),GTextOverflowModeTrailingEllipsis,GTextAlignmentRight,NULL);
+}
+static bool try_draw_horizontal_upcoming(GContext *ctx,const Layer *cell,bool selected,const Game *game,const char *time) {
+    if(!can_draw_horizontal_upcoming(game)) return false;
+    const char *details=game->details?game->details:"";
+    char matchup[64];
+    int n=snprintf(matchup,sizeof(matchup),"%s vs %s",game->team1.name,game->team2.name);
+    if(n<0 || (size_t)n>=sizeof(matchup)) return false;
+    GRect b=layer_get_bounds(cell);
+    int pad=PBL_IF_ROUND_ELSE(32,16), width=b.size.w-2*pad;
+    if(width<60) return false;
+    bool large=app_large_text();
+    const char *match_keys[]={FONT_KEY_GOTHIC_28_BOLD,FONT_KEY_GOTHIC_24_BOLD,FONT_KEY_GOTHIC_18_BOLD};
+    GFont match=NULL; int match_h=28;
+    for(int i=large?0:1;i<3;++i) {
+        GFont f=fonts_get_system_font(match_keys[i]);
+        if(row_text_width(matchup,f)<=width) { match=f; match_h=i==0?34:i==1?28:22; break; }
+    }
+    if(!match) return false;
+    const char *left[]={FONT_KEY_GOTHIC_24,FONT_KEY_GOTHIC_18,FONT_KEY_GOTHIC_14};
+    const char *right[]={FONT_KEY_GOTHIC_24_BOLD,FONT_KEY_GOTHIC_18_BOLD,FONT_KEY_GOTHIC_14_BOLD};
+    GFont lf,rf; int rw,lw;
+    int gap=details[0]&&time[0]?8:0;
+    // Round bottom rows need a narrower chord than their matchup line.
+    int status_pad=PBL_IF_ROUND_ELSE(48,16);
+    int status_width=b.size.w-2*status_pad;
+    if(status_width<60 || !choose_pair(details,time,status_width,gap,left+(large?0:1),right+(large?0:1),large?3:2,&lf,&rf,&rw,&lw)) return false;
+    // Preserve the visually approved compact Emery row positions.
+    int y=large?(b.size.h-62)/2:2+(b.size.h-58)/2;
+    int bottom_y=large?y+36:30+(b.size.h-58)/2;
+    int bottom_h=large?30:24;
+    if(!large && match_h==22) y+=4;
+    graphics_context_set_text_color(ctx,selected?GColorWhite:GColorBlack);
+    graphics_draw_text(ctx,matchup,match,GRect(pad,y,width,match_h),GTextOverflowModeTrailingEllipsis,GTextAlignmentLeft,NULL);
+    draw_pair(ctx,details,time,lf,rf,status_pad,status_width,bottom_y,bottom_h,lw,rw);
+    return true;
+}
+static void draw_scaled_stacked(GContext *ctx,const Layer *cell,bool selected,const Game *g,const char *time) {
+    GRect b=layer_get_bounds(cell);
+    bool large=app_large_text();
+    int pad=PBL_IF_ROUND_ELSE(32,16), width=b.size.w-2*pad;
+    if (width<40) return;
+    const char *names[]={g->team1.name?g->team1.name:"",g->team2.name?g->team2.name:""};
+    const char *scores[]={g->team1.score?g->team1.score:"",g->team2.score?g->team2.score:""};
+    const bool possession[]={g->possession==Team1,g->possession==Team2};
+    const char *keys[]={FONT_KEY_GOTHIC_24_BOLD,FONT_KEY_GOTHIC_18_BOLD,FONT_KEY_GOTHIC_14_BOLD};
+    GFont font=NULL;
+    int rw[2],lw[2],name_w[2];
+    // Fit both teams at the same font tier before drawing either line.
+    for (int tier=large?0:1;tier<3;++tier) {
+        font=fonts_get_system_font(keys[tier]);
+        bool fits=true;
+        for (int i=0;i<2;++i) {
+            int gap=possession[i]?12:8;
+            rw[i]=row_text_width(scores[i],font);
+            lw[i]=width-rw[i]-gap;
+            name_w[i]=row_text_width(names[i],font);
+            if (name_w[i]>lw[i] || lw[i]<0) fits=false;
+        }
+        if (fits) break;
+    }
+    graphics_context_set_text_color(ctx,selected?GColorWhite:GColorBlack);
+    graphics_context_set_fill_color(ctx,selected?GColorWhite:GColorBlack);
+    int top=large?4:(b.size.h-58)/2;
+    int pitch=large?28:18;
+    for (int i=0;i<2;++i) {
+        int gap=possession[i]?12:8;
+        // Exceptional long strings: protect the score and ellipsize the name.
+        int max_score=width-gap-20;
+        if(rw[i]>max_score) rw[i]=max_score;
+        lw[i]=width-rw[i]-gap;
+        int y=top+pitch*i;
+        draw_pair(ctx,names[i],scores[i],font,font,pad,width,y,large?28:18,lw[i],rw[i]);
+        if(possession[i]) {
+            int name_end=name_w[i]<lw[i]?name_w[i]:lw[i];
+            graphics_fill_circle(ctx,GPoint(pad+name_end+4,y+(large?15:12)),2);
+        }
+    }
+    const char *details=g->details?g->details:"";
+    const char *left[]={FONT_KEY_GOTHIC_18,FONT_KEY_GOTHIC_14};
+    const char *right[]={FONT_KEY_GOTHIC_18_BOLD,FONT_KEY_GOTHIC_14_BOLD};
+    GFont l,r; int status_rw,status_lw;
+    int gap=details[0]&&time[0]?8:0;
+    // Extra inset on the lower line of the round display; verify while scrolling.
+    int status_pad=PBL_IF_ROUND_ELSE(48,16);
+    int status_width=b.size.w-2*status_pad;
+    if (status_width<=20) return;
+    if(!choose_pair(details,time,status_width,gap,left,right,2,&l,&r,&status_rw,&status_lw)) {
+        if(status_rw>status_width/2)status_rw=status_width/2;
+        status_lw=status_width-status_rw-gap;
+    }
+    draw_pair(ctx,details,time,l,r,status_pad,status_width,large?62:top+36,large?24:22,status_lw,status_rw);
+}
+#endif
+
 static void menu_cell_game_large_draw(GContext *ctx, const Layer *cell_layer, bool selected, const Game *game) {
+    const char *details = game->details ? game->details : "";
+    const char *raw_time = game->time ? game->time : "";
+    char clock_buffer[6];
+    const char *time_str = display_text_equal(details,"LIVE") ? raw_time :
+        format_clock_time_string(raw_time,clock_buffer,sizeof(clock_buffer),clock_is_24h_style());
+    if (display_text_equal(details,"LIVE") && display_text_equal(raw_time,"LIVE")) time_str="";
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (try_draw_horizontal_upcoming(ctx,cell_layer,selected,game,time_str)) return;
+    draw_scaled_stacked(ctx,cell_layer,selected,game,time_str);
+#else
     GFont font_bold = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
     GFont font_regular = fonts_get_system_font(FONT_KEY_GOTHIC_14);
 
@@ -683,9 +964,6 @@ static void menu_cell_game_large_draw(GContext *ctx, const Layer *cell_layer, bo
     const char *t2_name = game->team2.name ? game->team2.name : "";
     const char *t1_score = game->team1.score ? game->team1.score : "";
     const char *t2_score = game->team2.score ? game->team2.score : "";
-    const char *details = game->details ? game->details : "";
-    const char *time_str = game->time ? game->time : "";
-
     GRect team_1_name_bounds = GRect(horz_padding, vert_padding, name_width, 18);
     graphics_draw_text(ctx, t1_name, font_bold, team_1_name_bounds, GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
 
@@ -711,6 +989,7 @@ static void menu_cell_game_large_draw(GContext *ctx, const Layer *cell_layer, bo
     } else if (game->possession == Team2) {
         graphics_fill_circle(ctx, GPoint(horz_padding + name_width + 4, vert_padding + 30), 2);
     }
+#endif
 }
 
 static void menu_draw_row_callback(GContext *ctx, const Layer *cell_layer, MenuIndex *cell_index, void *data) {

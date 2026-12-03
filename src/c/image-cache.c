@@ -3,6 +3,7 @@
 
 #define NUM_SPORTS 11
 static GBitmap *s_sport_icons[NUM_SPORTS];
+static GBitmap *s_settings_icon;
 
 void image_cache_init(void) {
     // Initialize the array to NULL, but do NOT load images yet!
@@ -12,6 +13,10 @@ void image_cache_init(void) {
 }
 
 void image_cache_deinit(void) {
+    if (s_settings_icon) {
+        gbitmap_destroy(s_settings_icon);
+        s_settings_icon = NULL;
+    }
     // Safely destroy only the images that were actually loaded
     for (int i = 0; i < NUM_SPORTS; i++) {
         if (s_sport_icons[i] != NULL) {
@@ -33,4 +38,11 @@ GBitmap* image_cache_get_sport_icon(Sport sport) {
     }
     
     return s_sport_icons[idx];
+}
+
+GBitmap *image_cache_get_settings_icon(void) {
+    if (!s_settings_icon) {
+        s_settings_icon = gbitmap_create_with_resource(RESOURCE_ID_SETTINGS_16);
+    }
+    return s_settings_icon;
 }

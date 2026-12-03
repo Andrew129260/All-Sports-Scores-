@@ -9,6 +9,7 @@
 #include "../../data/favorites-handler.h"
 #include "../../data/games-handler.h"
 #include "score-screen.h"
+#include "../../data/display-time.h"
 #include "score-layer.h"
 #include "schedule-layer.h"
 #include "../layers/header.h"
@@ -43,6 +44,8 @@ static HeaderData s_header_data;
 Game *g_game = NULL;
 
 static bool s_ui_built = false;
+// TextLayer retains the pointer, so converted time must outlive build_ui.
+static char s_display_clock[6];
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
 
@@ -336,6 +339,9 @@ static void build_ui(Window *window) {
 
     const char *details_str =
         g_game->details ? g_game->details : "";
+    if (!display_text_equal(details_str,"LIVE"))
+        time_str = format_clock_time_string(time_str,s_display_clock,sizeof(s_display_clock),clock_is_24h_style());
+    if (display_text_equal(details_str,"LIVE") && display_text_equal(time_str,"LIVE")) time_str="";
 
     const char *t1_score =
         g_game->team1.score ? g_game->team1.score : "";
@@ -486,7 +492,7 @@ static void build_ui(Window *window) {
     }
 
     if (time_str[0] &&
-        strcmp(time_str, details_str) != 0) {
+        !display_text_equal(time_str, details_str)) {
 
         append_round_footer(
             time_str,
@@ -497,11 +503,17 @@ static void build_ui(Window *window) {
     }
 
     if (broadcast_str) {
-        append_round_footer(
-            broadcast_str,
-            line_count > 0
-        );
-
+        // Gabbro has a centered footer, not Emery's three columns.
+        // A short label is safe only if it fits at the existing 18-bold size
+        // on the lower circular chord. Do not force a smaller footer font.
+        char labeled[96];
+        int n = snprintf(labeled, sizeof(labeled), "Watch: %s", broadcast_str);
+        GFont font = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
+        GSize label_size = graphics_text_layout_get_content_size(labeled, font,
+            GRect(0,0,2048,60), GTextOverflowModeWordWrap, GTextAlignmentCenter);
+        const char *shown = n > 0 && (size_t)n < sizeof(labeled) && label_size.w + 2 <= 104
+            ? labeled : broadcast_str;
+        append_round_footer(shown, line_count > 0);
         line_count++;
     }
 
@@ -613,10 +625,21 @@ static void build_ui(Window *window) {
         ++date_bottom;
     }
 
+    const char *broadcast_top = s_broad_buffer;
     char *broadcast_bottom = strchr(s_broad_buffer, '\n');
+    GFont watch_channel_font = NULL;
     if (broadcast_bottom) {
         *broadcast_bottom = '\0';
         ++broadcast_bottom;
+    } else if (s_broad_buffer[0]) {
+        // Never sacrifice broadcaster legibility for a caption.
+        const char *keys[] = {FONT_KEY_GOTHIC_18_BOLD,FONT_KEY_GOTHIC_18};
+        for (int i=0;i<2;++i) {
+            GFont candidate=fonts_get_system_font(keys[i]);
+            GSize size=graphics_text_layout_get_content_size(s_broad_buffer,candidate,GRect(0,0,2048,60),GTextOverflowModeWordWrap,GTextAlignmentCenter);
+            if(size.w+2<=side_w-2 && size.h+1<=bottom_h) { watch_channel_font=candidate; break; }
+        }
+        if(watch_channel_font) { broadcast_top="Watch:"; broadcast_bottom=s_broad_buffer; }
     }
 
     s_footer_line = text_layer_create(
@@ -673,8 +696,8 @@ static void build_ui(Window *window) {
         caption_font, GColorBlack, true);
 
     s_broadcast = create_emery_row_text(
-        window_layer, right_top, s_broad_buffer,
-        fitted_emery_top_font(s_broad_buffer, side_inner_w, top_h),
+        window_layer, right_top, broadcast_top,
+        fitted_emery_top_font(broadcast_top, side_inner_w, top_h),
         GColorBlack, true);
 
     s_details_bottom = create_emery_row_text(
@@ -689,7 +712,7 @@ static void build_ui(Window *window) {
 
     s_broadcast_bottom = create_emery_row_text(
         window_layer, right_bottom, broadcast_bottom,
-        fitted_emery_row_font(broadcast_bottom, side_inner_w, bottom_h),
+        watch_channel_font ? watch_channel_font : fitted_emery_row_font(broadcast_bottom, side_inner_w, bottom_h),
         GColorBlack, false);
 
     bounds.size.h -= header_height + 74;
@@ -980,6 +1003,9 @@ static void trigger_breakdown(void) {
 
     const char *details =
         g_game->details ? g_game->details : "";
+    char pregame_clock[6];
+    if (!display_text_equal(details,"LIVE"))
+        time = format_clock_time_string(time,pregame_clock,sizeof(pregame_clock),clock_is_24h_style());
 
     const bool has_score =
         t1_score[0] != '\0' || t2_score[0] != '\0';

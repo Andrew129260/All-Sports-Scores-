@@ -1275,17 +1275,15 @@ function formatBreakdownLineScore(sport, line) {
         if (line.runs != null) {
             const runs = Number(line.runs);
             const wickets = line.wickets != null ? Number(line.wickets) : 0;
-            const overs = line.overs != null ? Number(line.overs) : 0;
 
             /*
-             * Ignore empty fielding placeholders (0 runs, 0 wickets, 0 overs,
-             * and explicitly marked as non-batting) so Cricket breakdowns only
-             * list actual batting innings.
+             * Ignore zero-run, zero-wicket entries explicitly marked as
+             * fielding. ESPN can report the opponent's overs in these entries.
+             * Retain active batting innings and unknown batting states.
              */
             if (
                 runs === 0 &&
                 wickets === 0 &&
-                overs === 0 &&
                 line.isBatting === false
             ) {
                 return "";

@@ -1,4 +1,6 @@
 #include "pebble.h"
+#include "../../data/app-options.h"
+#include "large-menu-layout.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <time.h>
@@ -65,6 +67,9 @@ static int16_t s_gabbro_max_title_w;
 #endif
 
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+static GFont s_large_category_font;
+static int s_large_category_width;
+static int s_large_category_height;
 static AppTimer *s_nav_timer;
 static int s_pending_category;
 
@@ -255,6 +260,9 @@ static uint16_t get_num_rows(MenuLayer *menu, uint16_t section, void *ctx) {
 }
 
 static int16_t get_row_height(MenuLayer *menu, MenuIndex *index, void *ctx) {
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (app_large_text()) return PBL_IF_ROUND_ELSE(56, 52);
+#endif
 #if defined(PBL_PLATFORM_GABBRO)
     return 54;
 #elif defined(PBL_PLATFORM_EMERY)
@@ -314,6 +322,12 @@ static void draw_header(GContext *ctx, const Layer *cell, uint16_t section,
 static void draw_row(GContext *ctx, const Layer *cell, MenuIndex *index,
                      void *callback_context) {
     if (index->row > 2) return;
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (app_large_text() && s_preload_failed) {
+        draw_large_menu_label(ctx,cell,"Retry",NULL);
+        return;
+    }
+#endif
     GRect b = layer_get_bounds(cell);
     bool selected = menu_cell_layer_is_highlighted(cell);
     if (s_preload_failed) {
@@ -325,6 +339,18 @@ static void draw_row(GContext *ctx, const Layer *cell, MenuIndex *index,
             GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
         return;
     }
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (app_large_text()) {
+        int start = PBL_IF_ROUND_ELSE((b.size.w-26-s_large_category_width)/2, 8);
+        if (start < 8) start = 8;
+        draw_icon(ctx,GPoint(start+9,b.size.h/2),index->row,selected);
+        graphics_context_set_text_color(ctx,selected?GColorWhite:GColorBlack);
+        graphics_draw_text(ctx,s_titles[index->row],s_large_category_font,
+            GRect(start+26,(b.size.h-s_large_category_height)/2,s_large_category_width,s_large_category_height),
+            GTextOverflowModeTrailingEllipsis,GTextAlignmentLeft,NULL);
+        return;
+    }
+#endif
     int16_t icon_x = PBL_IF_ROUND_ELSE(42, 16);
     int16_t title_x = PBL_IF_ROUND_ELSE(63, 37);
 #if defined(PBL_PLATFORM_GABBRO)
@@ -414,6 +440,24 @@ static void load_window(Window *window) {
     s_menu = menu_layer_create(GRect(0, top, bounds.size.w,
                                      bounds.size.h - top));
     if (!s_menu) return;
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    // Measure the widest label once so all three original icons align.
+    if (app_large_text()) {
+        int max_width = bounds.size.w - PBL_IF_ROUND_ELSE(84, 16) - 26;
+        const char *keys[] = {FONT_KEY_GOTHIC_24_BOLD,FONT_KEY_GOTHIC_18_BOLD};
+        for (int tier=0;tier<2;++tier) {
+            s_large_category_font=fonts_get_system_font(keys[tier]);
+            s_large_category_height=tier==0?30:24;
+            s_large_category_width=0;
+            for (int i=0;i<3;++i) {
+                int w=menu_label_width(s_titles[i],s_large_category_font);
+                if (w>s_large_category_width) s_large_category_width=w;
+            }
+            if (s_large_category_width<=max_width) break;
+        }
+        if (s_large_category_width>max_width) s_large_category_width=max_width;
+    }
+#endif
 #if defined(PBL_PLATFORM_GABBRO)
     // This measures at window creation, never during scrolling/drawing.
     // A common maximum keeps the icons in a straight column instead of

@@ -1,5 +1,6 @@
 #include "pebble.h"
 #include "schedule-layer.h"
+#include "../../data/display-time.h"
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
 static const GPoint s_star_points[] = {
     {0, -8}, {2, -2}, {8, -2}, {3, 2}, {5, 8},
@@ -127,6 +128,9 @@ static void schedule_update_proc(Layer *layer, GContext *ctx) {
     const char *t1_rec = game->team1.record ? game->team1.record : "";
     const char *t2_rec = game->team2.record ? game->team2.record : "";
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (game_is_pregame(game)) { t1_rec = "--"; t2_rec = "--"; }
+#endif
     GFont t1_rec_font = font_rec;
     GFont t2_rec_font = font_rec;
     int record_h = 28;

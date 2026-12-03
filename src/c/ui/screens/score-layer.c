@@ -166,6 +166,9 @@ static void score_update_proc(
             is_final_status(time_str)
         );
 
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    record_showing = record_showing && (t1_rec[0] || t2_rec[0]);
+#endif
     GRect layer_bounds = layer_get_bounds(layer);
     int half_w = layer_bounds.size.w / 2;
 

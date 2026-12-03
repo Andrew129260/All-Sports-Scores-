@@ -1,5 +1,7 @@
 #include "pebble.h"
 #include "league-menu.h"
+#include "../../data/app-options.h"
+#include "large-menu-layout.h"
 #include "../../image-cache.h"
 #include "game-category-menu.h"
 #include "../layers/header.h"
@@ -129,6 +131,9 @@ static uint16_t menu_get_num_rows_callback(MenuLayer *menu_layer, uint16_t secti
 }
 
 static int16_t menu_get_row_height_callback(MenuLayer *menu_layer, MenuIndex *cell_index, void *data) {
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (app_large_text()) return large_menu_row_height();
+#endif
     return PBL_IF_ROUND_ELSE(60, 44);
 }
 
@@ -162,6 +167,9 @@ static void menu_draw_header_callback(GContext* ctx, const Layer *cell_layer, ui
 
 static void menu_draw_row_callback(GContext* ctx, const Layer *cell_layer, MenuIndex *cell_index, void *data) {
     if (cell_index->row >= s_num_leagues) return;
+#if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
+    if (app_large_text()) { draw_large_menu_label(ctx,cell_layer,s_leagues[cell_index->row],NULL); return; }
+#endif
     menu_cell_basic_draw(ctx, cell_layer, s_leagues[cell_index->row], "View Games", NULL);
 }
 

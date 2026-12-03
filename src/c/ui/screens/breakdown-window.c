@@ -24,29 +24,38 @@ static GBitmap *s_sport_icon = NULL;
 #if defined(PBL_PLATFORM_EMERY) || defined(PBL_PLATFORM_GABBRO)
 // Breakdown text is set once when the window opens. Fit it once here, never
 // inside a drawing callback, so large text does not slow menu navigation.
-static GFont font_for_breakdown(const char *text, GRect bounds) {
+static GFont font_for_breakdown(char *text, GRect bounds) {
     const char *font_keys[] = {
         FONT_KEY_GOTHIC_28_BOLD,
         FONT_KEY_GOTHIC_24_BOLD,
         FONT_KEY_GOTHIC_18_BOLD,
         FONT_KEY_GOTHIC_14_BOLD
     };
-
-    // TextLayer's visible glyphs can extend below the measured text box.
-    // Reserve breathing room so the final team-record line never sits on
-    // the bottom edge. Round screens need slightly more room for the mask.
-    const int16_t bottom_safety = PBL_IF_ROUND_ELSE(20, 16);
-
-    for (int i = 0; i < 3; ++i) {
-        GFont font = fonts_get_system_font(font_keys[i]);
-        GSize content = graphics_text_layout_get_content_size(
-            text, font, GRect(0, 0, bounds.size.w, 1024),
-            GTextOverflowModeWordWrap, GTextAlignmentCenter);
-        if (content.h + bottom_safety <= bounds.size.h) {
-            return font;
+    const int16_t bottom_safety = PBL_IF_ROUND_ELSE(20, 10);
+    // Preserve paragraph spacing unless eliminating redundant blank lines
+    // allows a larger font. Never remove any actual breakdown content.
+    static char compact[sizeof(s_breakdown_buffer)];
+    size_t used = 0;
+    for (const char *src=text; *src && used+1<sizeof(compact); ++src) {
+        if (*src=='\n' && used && compact[used-1]=='\n') continue;
+        compact[used++]=*src;
+    }
+    compact[used]='\0';
+    bool shorter = strcmp(text,compact)!=0;
+    for (int i=0;i<3;++i) {
+        GFont font=fonts_get_system_font(font_keys[i]);
+        GSize content=graphics_text_layout_get_content_size(text,font,
+            GRect(0,0,bounds.size.w,1024),GTextOverflowModeWordWrap,GTextAlignmentCenter);
+        if(content.h+bottom_safety<=bounds.size.h) return font;
+        if(shorter) {
+            GSize dense=graphics_text_layout_get_content_size(compact,font,
+                GRect(0,0,bounds.size.w,1024),GTextOverflowModeWordWrap,GTextAlignmentCenter);
+            if(dense.h+bottom_safety<=bounds.size.h) {
+                memcpy(text,compact,used+1);
+                return font;
+            }
         }
     }
-
     return fonts_get_system_font(font_keys[3]);
 }
 #endif
